@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agentvault — Provider-agnostic CLI for AgentVault v2.5 (Materialized-View + Live-Git + FTS5 Episodic Index).
+"""agentvault — Provider-agnostic CLI for AgentVault v2.5.2 (Materialized-View + Live-Git + FTS5 Episodic Index).
 
 Python 3 standard library only (including sqlite3 FTS5).
 Commands:
@@ -137,30 +137,55 @@ def has_unsafe_rel_segments(rel_str: str) -> bool:
     return any(p in ("..", ".") for p in parts if p != "")
 
 
+def _has_symlink_component_between(root: Path, path: Path) -> bool:
+    """Return True if `path` is not lexically under `root` or any component at/below `root` is a symlink."""
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return True
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
 def resolve_contained_path(
     base_dir: Path,
     candidate: Path,
     *,
+    trusted_root: Path | None = None,
     must_exist: bool = True,
     allow_symlinks: bool = False,
 ) -> Path | None:
-    """Resolve `candidate` and verify it stays strictly within `base_dir`."""
+    """Resolve `candidate` and verify `base_dir` and `candidate` stay strictly within authorized roots.
+
+    When `trusted_root` is provided (e.g. `VAULT_DIR`), verifies that neither `base_dir` nor any
+    ancestor component between `trusted_root` and `base_dir` / `candidate` is a symlink, and that
+    both `base_dir` and `candidate` resolve strictly inside `trusted_root`.
+    """
     try:
-        base_resolved = base_dir.resolve(strict=False)
+        if trusted_root is not None:
+            trusted_resolved = trusted_root.resolve(strict=False)
+            if not allow_symlinks:
+                if _has_symlink_component_between(trusted_root, base_dir):
+                    return None
+                if _has_symlink_component_between(trusted_root, candidate):
+                    return None
+            base_resolved = base_dir.resolve(strict=False)
+            base_resolved.relative_to(trusted_resolved)
+            resolved = candidate.resolve(strict=must_exist)
+            resolved.relative_to(base_resolved)
+            resolved.relative_to(trusted_resolved)
+            return resolved
+
         if not allow_symlinks:
-            # Check candidate and every intermediate component relative to base_dir for symlinks
-            if candidate.is_symlink():
+            if base_dir.is_symlink() or candidate.is_symlink():
                 return None
-            # Also check parent symlinks up to base_dir if candidate shares base_dir lexically
-            try:
-                rel_lex = candidate.relative_to(base_dir)
-                cur = base_dir
-                for part in rel_lex.parts:
-                    cur = cur / part
-                    if cur.is_symlink():
-                        return None
-            except ValueError:
-                pass
+            if _has_symlink_component_between(base_dir, candidate):
+                return None
+        base_resolved = base_dir.resolve(strict=False)
         resolved = candidate.resolve(strict=must_exist)
         resolved.relative_to(base_resolved)
         return resolved
@@ -175,11 +200,23 @@ def iter_contained_files(
     exact_name: str | None = None,
     recursive: bool = True,
     allow_symlinks: bool = False,
+    trusted_root: Path | None = None,
 ) -> list[Path]:
-    """Enumerate files inside `base_dir` without following directory symlinks or escaping `base_dir`."""
+    """Enumerate files inside `base_dir` without following directory symlinks or escaping `base_dir`/`trusted_root`."""
     if not base_dir.is_dir():
         return []
+    if not allow_symlinks:
+        if trusted_root is not None:
+            if _has_symlink_component_between(trusted_root, base_dir):
+                return []
+        elif base_dir.is_symlink():
+            return []
     base_resolved = base_dir.resolve(strict=False)
+    if trusted_root is not None:
+        try:
+            base_resolved.relative_to(trusted_root.resolve(strict=False))
+        except (OSError, ValueError, RuntimeError):
+            return []
     base_res_str = str(base_resolved)
     base_res_prefix = base_res_str if base_res_str.endswith("/") else (base_res_str + "/")
     out: list[Path] = []
@@ -193,7 +230,13 @@ def iter_contained_files(
                 continue
             if suffix is not None and not p.name.endswith(suffix):
                 continue
-            resolved = resolve_contained_path(base_resolved, p, must_exist=True, allow_symlinks=allow_symlinks)
+            resolved = resolve_contained_path(
+                base_dir,
+                p,
+                trusted_root=trusted_root,
+                must_exist=True,
+                allow_symlinks=allow_symlinks,
+            )
             if resolved is not None and resolved.is_file():
                 out.append(p)
         return out
@@ -419,7 +462,7 @@ def _persisted_project_workspace(vault: Path, project: str) -> Path | None:
     proj_dir = vault / "projects" / project
     for fname in ("NOW.md", "INVARIANTS.md", "STATE.md"):
         fp = proj_dir / fname
-        if resolve_contained_path(proj_dir, fp, must_exist=True) is not None and fp.is_file():
+        if resolve_contained_path(proj_dir, fp, trusted_root=vault, must_exist=True) is not None and fp.is_file():
             meta, _ = parse_frontmatter(fp.read_text(encoding="utf-8", errors="replace"))
             ws = meta.get("workspace")
             if isinstance(ws, str) and ws:
@@ -428,7 +471,7 @@ def _persisted_project_workspace(vault: Path, project: str) -> Path | None:
                     return p.resolve()
 
     index_path = vault / "_meta" / "INDEX.md"
-    if resolve_contained_path(vault / "_meta", index_path, must_exist=True) is not None and index_path.is_file():
+    if resolve_contained_path(vault / "_meta", index_path, trusted_root=vault, must_exist=True) is not None and index_path.is_file():
         for ln in index_path.read_text(encoding="utf-8", errors="replace").splitlines():
             if f"| `{project}` |" in ln:
                 parts = [c.strip() for c in ln.strip().strip("|").split("|")]
@@ -806,13 +849,14 @@ def format_live_git_section(git_info: dict[str, Any], include_log: bool = True) 
 # Auto-Derived ADR Supersession DAG
 # ---------------------------------------------------------------------------
 
-def load_adrs(proj_dir: Path) -> dict[str, Any]:
+def load_adrs(proj_dir: Path, vault: Path | None = None) -> dict[str, Any]:
     dec_dir = proj_dir / "decisions"
     adrs: list[dict[str, Any]] = []
     by_id: dict[str, dict[str, Any]] = {}
+    trusted = vault if vault is not None else proj_dir.parent.parent
 
     if dec_dir.is_dir():
-        for path in iter_contained_files(dec_dir, suffix=".md", recursive=False, allow_symlinks=False):
+        for path in iter_contained_files(dec_dir, suffix=".md", recursive=False, allow_symlinks=False, trusted_root=trusted):
             if not path.name.startswith("ADR-"):
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
@@ -1025,7 +1069,7 @@ def collect_wiki_index(vault: Path, project: str | None = None) -> list[dict[str
         sd = vault / "wiki" / subdir
         if not sd.is_dir():
             continue
-        for path in iter_contained_files(sd, suffix=".md", recursive=False, allow_symlinks=False):
+        for path in iter_contained_files(sd, suffix=".md", recursive=False, allow_symlinks=False, trusted_root=vault):
             text = path.read_text(encoding="utf-8", errors="replace")
             meta, body = parse_frontmatter(text)
             status = str(meta.get("status") or "").strip().lower()
@@ -1062,9 +1106,10 @@ def collect_wiki_index(vault: Path, project: str | None = None) -> list[dict[str
     return items
 
 
-def collect_experiment_headings(proj_dir: Path) -> list[tuple[str, str]]:
+def collect_experiment_headings(proj_dir: Path, vault: Path | None = None) -> list[tuple[str, str]]:
     exp_path = proj_dir / "EXPERIMENTS.md"
-    if resolve_contained_path(proj_dir, exp_path, must_exist=True) is None or not exp_path.is_file():
+    trusted = vault if vault is not None else proj_dir.parent.parent
+    if resolve_contained_path(proj_dir, exp_path, trusted_root=trusted, must_exist=True) is None or not exp_path.is_file():
         return []
     headings: list[tuple[str, str]] = []
     for ln in exp_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -1080,7 +1125,7 @@ def collect_latest_handoff(vault: Path, project: str) -> dict[str, str] | None:
     if not hdir.is_dir():
         return None
     proj_slug = slugify(project)
-    all_ho = iter_contained_files(hdir, suffix=".md", recursive=False, allow_symlinks=False)
+    all_ho = iter_contained_files(hdir, suffix=".md", recursive=False, allow_symlinks=False, trusted_root=vault)
     matches = sorted([p for p in all_ho if _handoff_project(p, [proj_slug]) == proj_slug], reverse=True)
     if not matches:
         return None
@@ -1344,65 +1389,68 @@ def cmd_query(args: argparse.Namespace) -> int:
     targets: list[Path] = []
     if zone == "experiments":
         if project:
-            ep = VAULT_DIR / "projects" / project / "EXPERIMENTS.md"
-            if not ep.is_file():
-                print(f"Experiments file does not exist: {ep}", file=sys.stderr)
+            p_dir = VAULT_DIR / "projects" / project
+            ep = p_dir / "EXPERIMENTS.md"
+            if resolve_contained_path(p_dir, ep, trusted_root=VAULT_DIR, must_exist=True) is None or not ep.is_file():
+                print(f"Experiments file does not exist or is outside authorized vault: {ep}", file=sys.stderr)
                 return 1
             targets.append(ep)
         else:
             pdir = VAULT_DIR / "projects"
-            if pdir.is_dir():
-                for proj_path in sorted(p for p in pdir.iterdir() if p.is_dir()):
+            if resolve_contained_path(VAULT_DIR, pdir, trusted_root=VAULT_DIR, must_exist=True) is not None and pdir.is_dir():
+                for proj_path in sorted(p for p in pdir.iterdir() if p.is_dir() and not p.is_symlink()):
                     ep = proj_path / "EXPERIMENTS.md"
-                    if ep.is_file():
+                    if resolve_contained_path(proj_path, ep, trusted_root=VAULT_DIR, must_exist=True) is not None and ep.is_file():
                         targets.append(ep)
     elif zone in ("decisions", "adrs"):
         if project:
-            dp = VAULT_DIR / "projects" / project / "decisions"
-            if not dp.is_dir():
-                print(f"Decisions directory does not exist: {dp}", file=sys.stderr)
+            p_dir = VAULT_DIR / "projects" / project
+            dp = p_dir / "decisions"
+            if resolve_contained_path(p_dir, dp, trusted_root=VAULT_DIR, must_exist=True) is None or not dp.is_dir():
+                print(f"Decisions directory does not exist or is outside authorized vault: {dp}", file=sys.stderr)
                 return 1
             targets.append(dp)
         else:
             pdir = VAULT_DIR / "projects"
-            if pdir.is_dir():
-                for proj_path in sorted(p for p in pdir.iterdir() if p.is_dir()):
+            if resolve_contained_path(VAULT_DIR, pdir, trusted_root=VAULT_DIR, must_exist=True) is not None and pdir.is_dir():
+                for proj_path in sorted(p for p in pdir.iterdir() if p.is_dir() and not p.is_symlink()):
                     dp = proj_path / "decisions"
-                    if dp.is_dir():
+                    if resolve_contained_path(proj_path, dp, trusted_root=VAULT_DIR, must_exist=True) is not None and dp.is_dir():
                         targets.append(dp)
     elif zone:
         if zone == "projects" and project:
             zp = VAULT_DIR / "projects" / project
         else:
             zp = VAULT_DIR / zone
-        if not zp.exists():
-            print(f"Zone path does not exist: {zp}", file=sys.stderr)
+        if resolve_contained_path(VAULT_DIR, zp, trusted_root=VAULT_DIR, must_exist=True) is None or not zp.exists():
+            print(f"Zone path does not exist or is outside authorized vault: {zp}", file=sys.stderr)
             return 1
         targets.append(zp)
     elif project:
         proj_dir = VAULT_DIR / "projects" / project
-        if resolve_contained_path(VAULT_DIR / "projects", proj_dir, must_exist=True) is None or not proj_dir.is_dir():
-            print(f"Project path does not exist: {proj_dir}", file=sys.stderr)
+        if resolve_contained_path(VAULT_DIR / "projects", proj_dir, trusted_root=VAULT_DIR, must_exist=True) is None or not proj_dir.is_dir():
+            print(f"Project path does not exist or is outside authorized vault: {proj_dir}", file=sys.stderr)
             return 1
         for fname in ("INVARIANTS.md", "NOW.md", "EXPERIMENTS.md", "STATE.md", "TASKS.md", "DECISIONS.md"):
             p = proj_dir / fname
-            if resolve_contained_path(proj_dir, p, must_exist=True) is not None and p.is_file():
+            if resolve_contained_path(proj_dir, p, trusted_root=VAULT_DIR, must_exist=True) is not None and p.is_file():
                 targets.append(p)
-        if (proj_dir / "decisions").is_dir() and not (proj_dir / "decisions").is_symlink():
-            targets.append(proj_dir / "decisions")
+        dec_dir = proj_dir / "decisions"
+        if resolve_contained_path(proj_dir, dec_dir, trusted_root=VAULT_DIR, must_exist=True) is not None and dec_dir.is_dir():
+            targets.append(dec_dir)
         # Include only wiki notes belonging to `project`, explicitly shared with `project`, or global (FIX-06/FIX-09)
         wdir = VAULT_DIR / "wiki"
         if wdir.is_dir():
-            for wp in iter_contained_files(wdir, suffix=".md", recursive=True, allow_symlinks=False):
+            for wp in iter_contained_files(wdir, suffix=".md", recursive=True, allow_symlinks=False, trusted_root=VAULT_DIR):
                 wmeta, _ = parse_frontmatter(wp.read_text(encoding="utf-8", errors="replace")[:2048])
                 if _wiki_visible_for_project(wp, wmeta, project, include_global=True):
                     targets.append(wp)
         gdir = VAULT_DIR / "global"
         if gdir.is_dir():
-            targets.extend(iter_contained_files(gdir, suffix=".md", recursive=True, allow_symlinks=False))
+            targets.extend(iter_contained_files(gdir, suffix=".md", recursive=True, allow_symlinks=False, trusted_root=VAULT_DIR))
         hdir = VAULT_DIR / "handoffs"
         if hdir.is_dir():
-            for hp in iter_contained_files(hdir, suffix=".md", recursive=False, allow_symlinks=False):
+            for hp in iter_contained_files(hdir, suffix=".md", recursive=False, allow_symlinks=False, trusted_root=VAULT_DIR):
                 if _handoff_project(hp, [project]) == project:
                     targets.append(hp)
     else:
@@ -1451,8 +1499,8 @@ def cmd_query(args: argparse.Namespace) -> int:
         md_files: list[Path] = []
         for t in targets:
             if t.is_dir():
-                md_files.extend(iter_contained_files(t, suffix=".md", recursive=True, allow_symlinks=False))
-            elif t.is_file() and resolve_contained_path(VAULT_DIR, t, must_exist=True) is not None:
+                md_files.extend(iter_contained_files(t, suffix=".md", recursive=True, allow_symlinks=False, trusted_root=VAULT_DIR))
+            elif t.is_file() and resolve_contained_path(VAULT_DIR, t, trusted_root=VAULT_DIR, must_exist=True) is not None:
                 md_files.append(t)
         for fp in md_files:
             rel = str(fp.relative_to(VAULT_DIR))
@@ -1591,7 +1639,19 @@ def _parse_markdown_h2_sections(
     fragments: dict[str, dict[str, Any]] = {}
     ordered_frags: list[str] = []
     entries: list[dict[str, Any]] = []
+    used_slugs: set[str] = set()
     omitted_total = 0
+
+    def _alloc_unique_slug(base: str) -> str:
+        if base not in used_slugs:
+            used_slugs.add(base)
+            return base
+        n = 2
+        while f"{base}-{n}" in used_slugs:
+            n += 1
+        cand = f"{base}-{n}"
+        used_slugs.add(cand)
+        return cand
 
     lead_txt = "\n".join(lead_lines).strip()
     if h2_sections:
@@ -1600,10 +1660,10 @@ def _parse_markdown_h2_sections(
             omitted_total += om
             total_l = len(lead_chunks)
             for idx, chunk in enumerate(lead_chunks, 1):
-                frag_id = "intro" if idx == 1 else f"intro-{idx}"
+                frag_id = _alloc_unique_slug("intro" if idx == 1 else f"intro-{idx}")
                 rec = {
                     "frag": frag_id,
-                    "ref_frag": None if idx == 1 else frag_id,
+                    "ref_frag": frag_id,
                     "heading": "Introduction",
                     "body": chunk,
                     "part": idx,
@@ -1612,15 +1672,13 @@ def _parse_markdown_h2_sections(
                 }
                 entries.append(rec)
                 fragments[frag_id] = rec
-                if idx == 1:
+                if idx == 1 and "intro-1" not in fragments:
                     fragments["intro-1"] = rec
                 ordered_frags.append(frag_id)
 
-        seen_slugs: dict[str, int] = {}
         for heading, slines in h2_sections:
             base_slug = slugify(heading)[:48] or "section"
-            seen_slugs[base_slug] = seen_slugs.get(base_slug, 0) + 1
-            sec_slug = base_slug if seen_slugs[base_slug] == 1 else f"{base_slug}-{seen_slugs[base_slug]}"
+            sec_slug = _alloc_unique_slug(base_slug)
             sec_body = "\n".join(slines).strip()
             if len(sec_body) <= section_chunk_chars:
                 rec = {
@@ -1641,7 +1699,7 @@ def _parse_markdown_h2_sections(
                 omitted_total += om
                 total_p = len(p_chunks)
                 for p_idx, chunk in enumerate(p_chunks, 1):
-                    frag_id = sec_slug if p_idx == 1 else f"{sec_slug}-p{p_idx}"
+                    frag_id = sec_slug if p_idx == 1 else _alloc_unique_slug(f"{sec_slug}-p{p_idx}")
                     rec = {
                         "frag": frag_id,
                         "ref_frag": frag_id,
@@ -1653,7 +1711,7 @@ def _parse_markdown_h2_sections(
                     }
                     entries.append(rec)
                     fragments[frag_id] = rec
-                    if p_idx == 1:
+                    if p_idx == 1 and f"{sec_slug}-p1" not in fragments:
                         fragments[f"{sec_slug}-p1"] = rec
                     ordered_frags.append(frag_id)
     else:
@@ -1662,10 +1720,10 @@ def _parse_markdown_h2_sections(
         omitted_total += om
         total_p = len(p_chunks)
         for p_idx, chunk in enumerate(p_chunks, 1):
-            frag_id = f"part-{p_idx}"
+            frag_id = _alloc_unique_slug(f"part-{p_idx}")
             rec = {
                 "frag": frag_id,
-                "ref_frag": None if p_idx == 1 else frag_id,
+                "ref_frag": frag_id if total_p > 1 else None,
                 "heading": f"Part {p_idx}/{total_p}",
                 "body": chunk,
                 "part": p_idx,
@@ -1675,6 +1733,10 @@ def _parse_markdown_h2_sections(
             entries.append(rec)
             fragments[frag_id] = rec
             ordered_frags.append(frag_id)
+
+    # Single-entry unsplit documents do not need an explicit fragment suffix
+    if len(entries) == 1 and not h2_sections:
+        entries[0]["ref_frag"] = None
 
     return {
         "has_h2": bool(h2_sections),
@@ -1884,7 +1946,7 @@ def cmd_show(args: argparse.Namespace) -> int:
         if not rec:
             print(f"ADR not found: {adr_id} in {proj_dir / 'decisions'}", file=sys.stderr)
             return 1
-        if resolve_contained_path(proj_dir / "decisions", rec["path"], must_exist=True, allow_symlinks=False) is None:
+        if resolve_contained_path(proj_dir / "decisions", rec["path"], trusted_root=VAULT_DIR, must_exist=True, allow_symlinks=False) is None:
             print(f"Refusing ADR outside authorized directory: {adr_id}", file=sys.stderr)
             return 1
         rel = str(rec["path"].relative_to(VAULT_DIR))
@@ -1911,8 +1973,8 @@ def cmd_show(args: argparse.Namespace) -> int:
             print("Project required for EXP lookup (pass `--project <slug>`).", file=sys.stderr)
             return 1
         exp_path = proj_dir / "EXPERIMENTS.md"
-        if resolve_contained_path(proj_dir, exp_path, must_exist=True, allow_symlinks=False) is None or not exp_path.is_file():
-            print(f"Missing {exp_path}", file=sys.stderr)
+        if resolve_contained_path(proj_dir, exp_path, trusted_root=VAULT_DIR, must_exist=True, allow_symlinks=False) is None or not exp_path.is_file():
+            print(f"Missing or unauthorized {exp_path}", file=sys.stderr)
             return 1
         found_exp, heading, content, p_idx, p_tot = _extract_exp_section(
             exp_path.read_text(encoding="utf-8", errors="replace"),
@@ -1937,6 +1999,9 @@ def cmd_show(args: argparse.Namespace) -> int:
             return 1
         sub = raw_sub.removesuffix(".md")
         wiki_root = VAULT_DIR / "wiki"
+        if resolve_contained_path(VAULT_DIR, wiki_root, trusted_root=VAULT_DIR, must_exist=True, allow_symlinks=False) is None:
+            print(f"Refusing symlink/unauthorized wiki directory: {target}", file=sys.stderr)
+            return 1
         candidates = [
             wiki_root / f"{sub}.md",
             wiki_root / "systems" / f"{sub}.md",
@@ -1946,12 +2011,12 @@ def cmd_show(args: argparse.Namespace) -> int:
         ]
         found: Path | None = None
         for c in candidates:
-            if resolve_contained_path(wiki_root, c, must_exist=True, allow_symlinks=False) is not None and c.is_file():
+            if resolve_contained_path(wiki_root, c, trusted_root=VAULT_DIR, must_exist=True, allow_symlinks=False) is not None and c.is_file():
                 found = c
                 break
         if not found:
             # Distinguish symlink/escape rejection from missing file
-            if any(c.is_symlink() for c in candidates):
+            if any(c.is_symlink() or c.parent.is_symlink() for c in candidates):
                 print(f"Refusing symlink outside authorized wiki directory: {target}", file=sys.stderr)
                 return 1
             print(f"Wiki note not found: {target}", file=sys.stderr)
@@ -1975,10 +2040,10 @@ def cmd_show(args: argparse.Namespace) -> int:
             print(f"Refusing invalid handoff identifier: {target}", file=sys.stderr)
             return 1
         hdir = VAULT_DIR / "handoffs"
-        if not hdir.is_dir():
-            print(f"Missing handoffs directory: {hdir}", file=sys.stderr)
+        if resolve_contained_path(VAULT_DIR, hdir, trusted_root=VAULT_DIR, must_exist=True, allow_symlinks=False) is None or not hdir.is_dir():
+            print(f"Missing or unauthorized handoffs directory: {hdir}", file=sys.stderr)
             return 1
-        contained_handoffs = iter_contained_files(hdir, suffix=".md", recursive=False, allow_symlinks=False)
+        contained_handoffs = iter_contained_files(hdir, suffix=".md", recursive=False, allow_symlinks=False, trusted_root=VAULT_DIR)
         if explicit_project:
             matches = sorted(
                 [p for p in contained_handoffs if _handoff_project(p, [explicit_project]) == explicit_project and sub in p.name],
@@ -2025,7 +2090,7 @@ def cmd_show(args: argparse.Namespace) -> int:
         cand = p_root.joinpath(*parts[1:])
         if not cand.name.endswith(".md"):
             cand = cand.with_suffix(".md")
-        if resolve_contained_path(p_root, cand, must_exist=True, allow_symlinks=False) is None or not cand.is_file():
+        if resolve_contained_path(p_root, cand, trusted_root=VAULT_DIR, must_exist=True, allow_symlinks=False) is None or not cand.is_file():
             print(f"Project file not found or outside authorized directory: {target}", file=sys.stderr)
             return 1
         # Special case: projects/<p>/EXPERIMENTS.md#EXP-NNN[-pK]
@@ -2051,7 +2116,7 @@ def cmd_show(args: argparse.Namespace) -> int:
         # Special case: ADR file gets derived status badge
         extra_hdr = ""
         if cand.parent.name == "decisions" and cand.name.startswith("ADR-"):
-            dag = load_adrs(p_root)
+            dag = load_adrs(p_root, vault=VAULT_DIR)
             for r in dag["adrs"]:
                 if r["path"].resolve() == cand.resolve():
                     extra_hdr = f" | Derived Status: {adr_status_badge(r)}"
@@ -2066,7 +2131,7 @@ def cmd_show(args: argparse.Namespace) -> int:
             return 1
         g_root = VAULT_DIR / "global"
         cand = g_root / (rel_sub if rel_sub.endswith(".md") else f"{rel_sub}.md")
-        if resolve_contained_path(g_root, cand, must_exist=True, allow_symlinks=False) is None or not cand.is_file():
+        if resolve_contained_path(g_root, cand, trusted_root=VAULT_DIR, must_exist=True, allow_symlinks=False) is None or not cand.is_file():
             print(f"Global note not found or outside authorized directory: {target}", file=sys.stderr)
             return 1
         rel = str(cand.relative_to(VAULT_DIR))
@@ -2131,7 +2196,7 @@ def verify_vault(
             }
         )
 
-    all_md = iter_contained_files(vault, suffix=".md", recursive=True, allow_symlinks=False)
+    all_md = iter_contained_files(vault, suffix=".md", recursive=True, allow_symlinks=False, trusted_root=vault)
     all_rel_no_ext = {str(p.relative_to(vault).with_suffix("")) for p in all_md}
     all_basenames = {p.stem for p in all_md}
 
@@ -2150,7 +2215,7 @@ def verify_vault(
 
     # --- 1. Vault-wide checks: Secrets, Frontmatter, Wikilinks, Table Pipes, INDEX budget ---
     index_path = vault / "_meta" / "INDEX.md"
-    if resolve_contained_path(vault, index_path, must_exist=True) is not None and index_path.is_file():
+    if resolve_contained_path(vault / "_meta", index_path, trusted_root=vault, must_exist=True) is not None and index_path.is_file():
         idx_bytes = index_path.stat().st_size
         if idx_bytes > max_index_bytes:
             add_finding(
@@ -2304,7 +2369,7 @@ def verify_vault(
         adr_by_path: dict[Path, dict[str, Any]] = {r["path"]: r for r in adr_dag["adrs"]}
 
         scoped_files: list[tuple[Path, str]] = []
-        for p in iter_contained_files(proj_dir, suffix=".md", recursive=True, allow_symlinks=False):
+        for p in iter_contained_files(proj_dir, suffix=".md", recursive=True, allow_symlinks=False, trusted_root=vault):
             if p.name in ("INVARIANTS.md", "NOW.md", "STATE.md", "TASKS.md"):
                 scope = "hop1_surface"
             elif p.name == "DECISIONS.md":
@@ -2320,14 +2385,14 @@ def verify_vault(
         for subdir in ("systems", "concepts", "playbooks"):
             sd = vault / "wiki" / subdir
             if sd.is_dir():
-                for p in iter_contained_files(sd, suffix=".md", recursive=False, allow_symlinks=False):
+                for p in iter_contained_files(sd, suffix=".md", recursive=False, allow_symlinks=False, trusted_root=vault):
                     meta, _ = parse_frontmatter(p.read_text(encoding="utf-8", errors="replace"))
                     if subdir in ("systems", "playbooks") and _wiki_matches_project(p, meta, pname):
                         scoped_files.append((p, "wiki"))
 
         hdir = vault / "handoffs"
         if hdir.is_dir():
-            for p in iter_contained_files(hdir, suffix=".md", recursive=False, allow_symlinks=False):
+            for p in iter_contained_files(hdir, suffix=".md", recursive=False, allow_symlinks=False, trusted_root=vault):
                 if _handoff_project(p, [pname]) == pname:
                     scoped_files.append((p, "archived_handoff"))
 
@@ -3004,6 +3069,34 @@ def cmd_hygiene_report(args: argparse.Namespace) -> int:
         else:
             print("- **Active `wiki/` staleness warnings:** 0")
 
+    idx_cov = _query_index_coverage_summary(INDEX_DB)
+    print("")
+    if idx_cov.get("available"):
+        ps_n = idx_cov["partial_sources"]
+        om_n = idx_cov["omitted_chunks_total"]
+        tm_n = idx_cov["truncated_msgs_total"]
+        print(
+            f"## Episodic Index Coverage ({idx_cov['total_sources']} sources, "
+            f"{idx_cov['total_docs']} docs, {idx_cov['db_bytes'] / 1024.0:.1f} KB)"
+        )
+        if ps_n > 0:
+            print(
+                f"- **Partial coverage (cumulative):** {ps_n} source(s) "
+                f"({om_n} omitted chunk(s), {tm_n} truncated message(s))"
+            )
+            for item in idx_cov["partial_details"][:5]:
+                print(
+                    f"  - `{item['source_key']}`: omitted_chunks={item['omitted_chunks']}, "
+                    f"truncated_msgs={item['truncated_msgs']}"
+                )
+            if ps_n > 5:
+                print(f"  - ... (+{ps_n - 5} more)")
+        else:
+            print("- **Partial coverage (cumulative):** 0 sources (complete coverage under current caps)")
+    else:
+        print("## Episodic Index Coverage")
+        print(f"- Index not built yet at `{INDEX_DB}`")
+
     print("")
     print("Manual-only 0-token diagnostic. Run consolidation ONLY when explicitly authorized by the user.")
     return 0
@@ -3017,8 +3110,8 @@ def cmd_now_set(args: argparse.Namespace) -> int:
     slug = slugify(args.project)
     agent = slugify(args.agent)
     proj_dir = VAULT_DIR / "projects" / slug
-    if not proj_dir.is_dir():
-        print(f"Project directory does not exist: {proj_dir} (run `agentvault init-project` first)", file=sys.stderr)
+    if resolve_contained_path(VAULT_DIR / "projects", proj_dir, trusted_root=VAULT_DIR, must_exist=True) is None or not proj_dir.is_dir():
+        print(f"Project directory does not exist or is outside authorized vault: {proj_dir} (run `agentvault init-project` first)", file=sys.stderr)
         return 1
 
     if args.file:
@@ -3050,7 +3143,7 @@ def cmd_now_set(args: argparse.Namespace) -> int:
         return 1
 
     now_path = proj_dir / "NOW.md"
-    if resolve_contained_path(proj_dir, now_path, must_exist=False) is None:
+    if resolve_contained_path(proj_dir, now_path, trusted_root=VAULT_DIR, must_exist=False) is None:
         print(f"Refusing to write NOW.md outside authorized project directory: {proj_dir}", file=sys.stderr)
         return 1
     workspace = args.workspace
@@ -3324,21 +3417,23 @@ def _chunk_messages_counted(
     max_chunk_chars: int = 4000,
     max_chunks: int = 64,
     max_msg_chars: int = 0,
-) -> tuple[list[str], int]:
+) -> tuple[list[str], int, int]:
     """Chunk conversation messages without silently truncating long messages or middle turns.
 
-    Returns `(chunks, omitted_chunk_count)`.
+    Returns `(chunks, omitted_chunk_count, truncated_msg_count)`.
     """
     if not messages:
-        return [], 0
+        return [], 0, 0
 
     segments: list[str] = []
+    truncated_msgs = 0
     for role, raw_text in messages:
         cleaned = raw_text.strip()
         if not cleaned:
             continue
         if max_msg_chars > 0 and len(cleaned) > max_msg_chars:
             cleaned = truncate_text(cleaned, max_msg_chars)
+            truncated_msgs += 1
         prefix = f"[{role}] "
         cont_prefix = f"[{role} cont.] "
         body_budget = max(256, max_chunk_chars - len(cont_prefix))
@@ -3376,7 +3471,7 @@ def _chunk_messages_counted(
             step = len(middle) / float(mid_slots)
             sampled_mid = [middle[min(len(middle) - 1, int(i * step))] for i in range(mid_slots)]
         chunks = chunks[:keep_head] + sampled_mid + (chunks[-keep_tail:] if keep_tail > 0 else [])
-    return chunks, omitted
+    return chunks, omitted, truncated_msgs
 
 
 def _chunk_messages(
@@ -3384,7 +3479,7 @@ def _chunk_messages(
     max_chunk_chars: int = 4000,
     max_chunks: int = 64,
 ) -> list[str]:
-    chunks, _ = _chunk_messages_counted(messages, max_chunk_chars=max_chunk_chars, max_chunks=max_chunks)
+    chunks, _, _ = _chunk_messages_counted(messages, max_chunk_chars=max_chunk_chars, max_chunks=max_chunks)
     return chunks
 
 
@@ -3393,10 +3488,15 @@ def _extract_vault_docs(
     path: Path,
     known_slugs: list[str],
 ) -> tuple[str, str, list[tuple[str, str, str, str]], int]:
-    """Return `(project, shared_projects_csv, list of (ts, title, ref, body), omitted_chunks)`."""
+    """Return `(project, shared_projects_csv, list of (ts, title, ref, body), omitted_chunks)`.
+
+    Redacts secrets BEFORE section parsing, chunking, or title truncation so multi-line blocks
+    (such as PEM private keys) crossing chunk boundaries never leak partial material.
+    """
     rel = str(path.relative_to(vault))
     text = path.read_text(encoding="utf-8", errors="replace")
-    meta, body = parse_frontmatter(text)
+    meta, raw_body = parse_frontmatter(text)
+    body = redact_secrets(raw_body)
     st = path.stat()
     fallback_ts = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).strftime("%Y-%m-%d")
     ts = str(meta.get("updated_at") or meta.get("updated") or meta.get("created_at") or fallback_ts).strip()[:19]
@@ -3455,7 +3555,7 @@ def _extract_vault_docs(
         if sections:
             docs_out: list[tuple[str, str, str, str]] = []
             for eid, etitle, slines in sections:
-                base_title = f"{eid}: {etitle}" if etitle else eid
+                base_title = redact_secrets(f"{eid}: {etitle}" if etitle else eid)
                 sec_body = "\n".join(slines).strip()
                 if len(sec_body) <= doc_chunk_chars:
                     docs_out.append((ts, truncate_text(base_title, 180), f"{rel}#{eid}", sec_body))
@@ -3470,7 +3570,7 @@ def _extract_vault_docs(
                         docs_out.append((ts, truncate_text(t_part, 180), ref, chunk))
             return project, shared_csv, docs_out, omitted_total
 
-    title = str(meta.get("title") or extract_h1(body) or path.stem).strip()
+    title = redact_secrets(str(meta.get("title") or extract_h1(body) or path.stem).strip())
     stripped_body = body.strip()
 
     # Split long wiki/ or vault Markdown files using shared H2 section parser (100% parity with `show`)
@@ -3633,19 +3733,22 @@ def _extract_codex_docs(
     sample_text = "\n".join(txt for _, txt in messages[:4])
     project = _infer_session_project(None, cwds, sample_text, known_slugs, project_repos)
 
+    # Redact secrets BEFORE chunking and BEFORE deriving/truncating title
+    redacted_messages = [(role, redact_secrets(txt)) for role, txt in messages]
+
     chunk_chars = _int_env("AGENTVAULT_INDEX_CHUNK_CHARS", 4000, min_val=500)
     max_chunks = _int_env("AGENTVAULT_INDEX_MAX_SESSION_CHUNKS", 64, min_val=1)
     max_msg_chars = _int_env("AGENTVAULT_INDEX_MAX_MSG_CHARS", 0, min_val=0)
-    chunks, omitted = _chunk_messages_counted(
-        messages,
+    chunks, omitted, trunc_msgs = _chunk_messages_counted(
+        redacted_messages,
         max_chunk_chars=chunk_chars,
         max_chunks=max_chunks,
         max_msg_chars=max_msg_chars,
     )
     if not chunks:
-        return project, [], omitted
+        return project, [], omitted, trunc_msgs
 
-    first_user = next((txt for role, txt in messages if role == "user"), messages[0][1])
+    first_user = next((txt for role, txt in redacted_messages if role == "user"), redacted_messages[0][1])
     base_title = re.sub(r"^\[T3 Code:[^\]]*\]\s*", "", first_user).strip()
     base_title = " ".join(base_title.splitlines()[:2]).strip()
     base_title = truncate_text(base_title or f"Codex session {short_id}", 80)
@@ -3656,7 +3759,7 @@ def _extract_codex_docs(
         title = f"{base_title} ({idx}/{total})" if total > 1 else base_title
         ref = f"{base_ref}#c{idx}" if total > 1 else base_ref
         docs_out.append((ts, title, ref, ch))
-    return project, docs_out, omitted
+    return project, docs_out, omitted, trunc_msgs
 
 
 def _clean_ag_user_input(raw: str) -> str:
@@ -3739,7 +3842,7 @@ def _extract_ag_docs(
                     for pm in re.finditer(r"(/home/[A-Za-z0-9._/\-]+)", content):
                         path_hints.append(pm.group(1))
                 elif obj.get("thinking"):
-                    th = str(obj.get("thinking") or "").strip()
+                    th = redact_secrets(str(obj.get("thinking") or "").strip())
                     if th:
                         fallback_thinking.append(truncate_text(th, 400))
 
@@ -3755,19 +3858,22 @@ def _extract_ag_docs(
     sample_text = "\n".join(txt for _, txt in messages[:6])
     project = _infer_session_project(explicit_project, path_hints, sample_text, known_slugs, project_repos)
 
+    # Redact secrets BEFORE chunking and BEFORE deriving/truncating title
+    redacted_messages = [(role, redact_secrets(txt)) for role, txt in messages]
+
     chunk_chars = _int_env("AGENTVAULT_INDEX_CHUNK_CHARS", 4000, min_val=500)
     max_chunks = _int_env("AGENTVAULT_INDEX_MAX_SESSION_CHUNKS", 64, min_val=1)
     max_msg_chars = _int_env("AGENTVAULT_INDEX_MAX_MSG_CHARS", 0, min_val=0)
-    chunks, omitted = _chunk_messages_counted(
-        messages,
+    chunks, omitted, trunc_msgs = _chunk_messages_counted(
+        redacted_messages,
         max_chunk_chars=chunk_chars,
         max_chunks=max_chunks,
         max_msg_chars=max_msg_chars,
     )
     if not chunks:
-        return project, [], omitted
+        return project, [], omitted, trunc_msgs
 
-    first_text = next((txt for role, txt in messages if role == "user"), messages[0][1])
+    first_text = next((txt for role, txt in redacted_messages if role == "user"), redacted_messages[0][1])
     base_title = re.sub(r"^\[T3 Code:[^\]]*\]\s*", "", first_text).strip()
     base_title = " ".join(base_title.splitlines()[:2]).strip()
     base_title = truncate_text(base_title or f"Antigravity session {short_id}", 80)
@@ -3778,7 +3884,59 @@ def _extract_ag_docs(
         title = f"{base_title} ({idx}/{total})" if total > 1 else base_title
         ref = f"{base_ref}#c{idx}" if total > 1 else base_ref
         docs_out.append((ts, title, ref, ch))
-    return project, docs_out, omitted
+    return project, docs_out, omitted, trunc_msgs
+
+
+def _parse_partial_meta(meta_str: str) -> tuple[int, int]:
+    """Extract `(omitted_chunks, truncated_msgs)` from `indexed_sources.meta`."""
+    om = 0
+    tm = 0
+    if not meta_str:
+        return 0, 0
+    m_om = re.search(r"(?:^|;)omitted_chunks=(\d+)", meta_str)
+    if m_om:
+        om = int(m_om.group(1))
+    m_tm = re.search(r"(?:^|;)truncated_msgs=(\d+)", meta_str)
+    if m_tm:
+        tm = int(m_tm.group(1))
+    return om, tm
+
+
+def _query_index_coverage_summary(db_path: Path) -> dict[str, Any]:
+    """Read-only cumulative partial-coverage summary from `indexed_sources.meta`."""
+    if not db_path.is_file():
+        return {"available": False}
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        try:
+            total_sources = int(conn.execute("SELECT COUNT(*) FROM indexed_sources").fetchone()[0])
+            total_docs = int(conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0])
+            partial_details: list[dict[str, Any]] = []
+            omitted_total = 0
+            trunc_msgs_total = 0
+            for skey, meta_str in conn.execute(
+                "SELECT source_key, meta FROM indexed_sources WHERE meta LIKE '%omitted_chunks=%' OR meta LIKE '%truncated_msgs=%' ORDER BY source_key"
+            ).fetchall():
+                om, tm = _parse_partial_meta(str(meta_str or ""))
+                if om > 0 or tm > 0:
+                    omitted_total += om
+                    trunc_msgs_total += tm
+                    partial_details.append({"source_key": str(skey), "omitted_chunks": om, "truncated_msgs": tm})
+        finally:
+            conn.close()
+        return {
+            "available": True,
+            "db": str(db_path),
+            "db_bytes": db_path.stat().st_size,
+            "total_sources": total_sources,
+            "total_docs": total_docs,
+            "partial_sources": len(partial_details),
+            "omitted_chunks_total": omitted_total,
+            "truncated_msgs_total": trunc_msgs_total,
+            "partial_details": partial_details,
+        }
+    except (sqlite3.Error, OSError):
+        return {"available": False}
 
 
 def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, Any]:
@@ -3798,6 +3956,7 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
         conn = _open_index_db(target_db, rebuild=False)
         truncated_sources = 0
         omitted_chunks_total = 0
+        truncated_msgs_run = 0
         try:
             existing: dict[str, tuple[int, int, str]] = {
                 row[0]: (int(row[1]), int(row[2]), str(row[3]))
@@ -3819,12 +3978,20 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                 meta_str: str,
                 docs_list: list[tuple[str, str, str, str]],
                 omitted_chunks: int = 0,
+                truncated_msgs: int = 0,
             ) -> None:
-                nonlocal updated_sources, truncated_sources, omitted_chunks_total
-                if omitted_chunks > 0:
+                nonlocal updated_sources, truncated_sources, omitted_chunks_total, truncated_msgs_run
+                if omitted_chunks > 0 or truncated_msgs > 0:
                     truncated_sources += 1
                     omitted_chunks_total += omitted_chunks
-                    meta_str = f"{meta_str};omitted_chunks={omitted_chunks}" if meta_str else f"omitted_chunks={omitted_chunks}"
+                    truncated_msgs_run += truncated_msgs
+                    extra_bits = []
+                    if omitted_chunks > 0:
+                        extra_bits.append(f"omitted_chunks={omitted_chunks}")
+                    if truncated_msgs > 0:
+                        extra_bits.append(f"truncated_msgs={truncated_msgs}")
+                    suffix_meta = ";".join(extra_bits)
+                    meta_str = f"{meta_str};{suffix_meta}" if meta_str else suffix_meta
                 conn.execute("DELETE FROM docs WHERE source_key = ?", (source_key,))
                 for ts, title, ref, body in docs_list:
                     r_title = redact_secrets(title)
@@ -3853,7 +4020,7 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                     zdir = VAULT_DIR / zone
                     if not zdir.is_dir() or zdir.is_symlink():
                         continue
-                    for path in iter_contained_files(zdir, suffix=".md", recursive=True, allow_symlinks=False):
+                    for path in iter_contained_files(zdir, suffix=".md", recursive=True, allow_symlinks=False, trusted_root=VAULT_DIR):
                         rel = str(path.relative_to(VAULT_DIR))
                         if rel.startswith("_meta/templates/"):
                             continue
@@ -3875,7 +4042,7 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                         sdir = CODEX_DIR / sub
                         if not sdir.is_dir() or sdir.is_symlink():
                             continue
-                        for path in iter_contained_files(sdir, suffix=".jsonl", recursive=True, allow_symlinks=False):
+                        for path in iter_contained_files(sdir, suffix=".jsonl", recursive=True, allow_symlinks=False, trusted_root=CODEX_DIR):
                             lname = path.name.lower()
                             if "auth" in lname or "secret" in lname:
                                 continue
@@ -3888,14 +4055,14 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                             prev = existing.get(skey)
                             if prev and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
                                 continue
-                            proj, docs_list, omitted = _extract_codex_docs(path, known_slugs, project_repos)
-                            upsert_source(skey, "codex_session", proj, "", st.st_mtime_ns, st.st_size, "", docs_list, omitted)
+                            proj, docs_list, omitted, tmsgs = _extract_codex_docs(path, known_slugs, project_repos)
+                            upsert_source(skey, "codex_session", proj, "", st.st_mtime_ns, st.st_size, "", docs_list, omitted, tmsgs)
 
                 # 3. Antigravity compact transcript.jsonl ONLY (strictly contained in AG_DIR; never transcript_full.jsonl)
                 if AG_DIR.is_dir():
                     ag_candidates = [
                         p
-                        for p in iter_contained_files(AG_DIR, exact_name="transcript.jsonl", recursive=True, allow_symlinks=False)
+                        for p in iter_contained_files(AG_DIR, exact_name="transcript.jsonl", recursive=True, allow_symlinks=False, trusted_root=AG_DIR)
                         if "auth" not in str(p).lower() and "secret" not in str(p).lower()
                     ]
                     for path in ag_candidates:
@@ -3908,8 +4075,8 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                         prev = existing.get(skey)
                         if prev and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
                             continue
-                        proj, docs_list, omitted = _extract_ag_docs(path, known_slugs, project_repos)
-                        upsert_source(skey, "antigravity_session", proj, "", st.st_mtime_ns, st.st_size, "", docs_list, omitted)
+                        proj, docs_list, omitted, tmsgs = _extract_ag_docs(path, known_slugs, project_repos)
+                        upsert_source(skey, "antigravity_session", proj, "", st.st_mtime_ns, st.st_size, "", docs_list, omitted, tmsgs)
 
                 # 4. Git commits (latest N per project repo, keyed by HEAD SHA)
                 for pname, repo_path in sorted(project_repos.items()):
@@ -3938,8 +4105,8 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                                 continue
                             short_sha = cols[1].strip()
                             c_date = cols[2].strip()[:19]
-                            subj = cols[3].strip()
-                            c_body = cols[4].strip() if len(cols) > 4 else ""
+                            subj = redact_secrets(cols[3].strip())
+                            c_body = redact_secrets(cols[4].strip()) if len(cols) > 4 else ""
                             ref = f"git:{pname}@{short_sha}"
                             full_body = f"{short_sha} ({c_date[:10]}) {subj}" + (f"\n{c_body}" if c_body else "")
                             docs_list.append((c_date, truncate_text(subj, 160), ref, truncate_text(full_body, 4000)))
@@ -3958,6 +4125,17 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                 str(r[0]): int(r[1])
                 for r in conn.execute("SELECT source_type, COUNT(*) FROM docs GROUP BY source_type").fetchall()
             }
+            cum_partial_sources = 0
+            cum_omitted_chunks = 0
+            cum_truncated_msgs = 0
+            for (m_str,) in conn.execute(
+                "SELECT meta FROM indexed_sources WHERE meta LIKE '%omitted_chunks=%' OR meta LIKE '%truncated_msgs=%'"
+            ).fetchall():
+                om, tm = _parse_partial_meta(str(m_str or ""))
+                if om > 0 or tm > 0:
+                    cum_partial_sources += 1
+                    cum_omitted_chunks += om
+                    cum_truncated_msgs += tm
         except Exception:
             conn.close()
             if tmp_db is not None and tmp_db.exists():
@@ -3983,13 +4161,22 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
         "pruned_sources": pruned,
         "truncated_sources": truncated_sources,
         "omitted_chunks": omitted_chunks_total,
+        "truncated_msgs": truncated_msgs_run,
+        "cumulative_partial_sources": cum_partial_sources,
+        "cumulative_omitted_chunks": cum_omitted_chunks,
+        "cumulative_truncated_msgs": cum_truncated_msgs,
         "total_docs": total_docs,
         "docs_by_source": by_source,
         "db_bytes": db_bytes,
         "elapsed_ms": elapsed_ms,
     }
     if not quiet:
-        trunc_note = f", truncated {truncated_sources} sources ({omitted_chunks_total} chunks omitted)" if omitted_chunks_total > 0 else ""
+        partial_bits = []
+        if cum_omitted_chunks > 0:
+            partial_bits.append(f"{cum_omitted_chunks} chunks omitted")
+        if cum_truncated_msgs > 0:
+            partial_bits.append(f"{cum_truncated_msgs} msgs truncated")
+        trunc_note = f", partial coverage: {cum_partial_sources} source(s) ({', '.join(partial_bits)})" if partial_bits else ""
         print(
             f"Indexed/updated {updated_sources} sources, pruned {pruned}{trunc_note}, "
             f"total {total_docs} docs, DB {db_bytes / 1024.0:.1f} KB in {elapsed_ms} ms"
@@ -4335,13 +4522,29 @@ def cmd_status(_args: argparse.Namespace) -> int:
         print(f"Last backup:     {last_backup}")
     else:
         print("Last backup:     not initialized yet")
+
+    idx_cov = _query_index_coverage_summary(INDEX_DB)
+    if idx_cov.get("available"):
+        ps_n = idx_cov["partial_sources"]
+        cov_str = (
+            f"partial coverage: {ps_n} source(s), {idx_cov['omitted_chunks_total']} omitted chunks, "
+            f"{idx_cov['truncated_msgs_total']} truncated msgs"
+            if ps_n > 0
+            else "complete coverage"
+        )
+        print(
+            f"Episodic index:  {INDEX_DB} ({idx_cov['db_bytes'] / 1024.0:.1f} KB, "
+            f"{idx_cov['total_docs']} docs / {idx_cov['total_sources']} sources; {cov_str})"
+        )
+    else:
+        print(f"Episodic index:  {INDEX_DB} (NOT BUILT)")
     return 0
 
 
 def append_log_entry(agent: str, action: str, target: str, summary: str) -> None:
     meta_dir = VAULT_DIR / "_meta"
     log_path = meta_dir / "LOG.md"
-    if resolve_contained_path(meta_dir, log_path, must_exist=False) is None:
+    if resolve_contained_path(meta_dir, log_path, trusted_root=VAULT_DIR, must_exist=False) is None:
         raise ValueError(f"Refusing to write log outside authorized directory: {meta_dir}")
     ok_sec, sec_err = validate_no_secrets("\n".join([agent, action, target, summary]), "_meta/LOG.md")
     if not ok_sec:
@@ -4382,8 +4585,11 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     filename = f"{ts_file}-{proj}-{agent}-{short_id}.md"
     hdir = VAULT_DIR / "handoffs"
     out_path = hdir / filename
-    if resolve_contained_path(hdir, out_path, must_exist=False) is None:
+    if resolve_contained_path(hdir, out_path, trusted_root=VAULT_DIR, must_exist=False) is None:
         print(f"Refusing to write handoff outside authorized directory: {hdir}", file=sys.stderr)
+        return 1
+    if resolve_contained_path(VAULT_DIR / "_meta", VAULT_DIR / "_meta" / "LOG.md", trusted_root=VAULT_DIR, must_exist=False) is None:
+        print(f"Refusing to update log outside authorized directory: {VAULT_DIR / '_meta'}", file=sys.stderr)
         return 1
 
     if args.file:
@@ -4430,8 +4636,16 @@ def cmd_handoff(args: argparse.Namespace) -> int:
 def cmd_init_project(args: argparse.Namespace) -> int:
     slug = slugify(args.slug)
     proj_dir = VAULT_DIR / "projects" / slug
-    if resolve_contained_path(VAULT_DIR / "projects", proj_dir, must_exist=False) is None:
+    if resolve_contained_path(VAULT_DIR / "projects", proj_dir, trusted_root=VAULT_DIR, must_exist=False) is None:
         print(f"Refusing to initialize project outside authorized directory: {VAULT_DIR / 'projects'}", file=sys.stderr)
+        return 1
+    meta_dir = VAULT_DIR / "_meta"
+    index_path = meta_dir / "INDEX.md"
+    if resolve_contained_path(meta_dir, index_path, trusted_root=VAULT_DIR, must_exist=False) is None:
+        print(f"Refusing to update index outside authorized directory: {meta_dir}", file=sys.stderr)
+        return 1
+    if resolve_contained_path(meta_dir, meta_dir / "LOG.md", trusted_root=VAULT_DIR, must_exist=False) is None:
+        print(f"Refusing to update log outside authorized directory: {meta_dir}", file=sys.stderr)
         return 1
     if proj_dir.exists() and not args.force:
         print(f"Project already exists: {proj_dir}", file=sys.stderr)
@@ -4443,7 +4657,11 @@ def cmd_init_project(args: argparse.Namespace) -> int:
     if not ok_sec:
         print(sec_err, file=sys.stderr)
         return 1
-    (proj_dir / "decisions").mkdir(parents=True, exist_ok=True)
+    dec_dir = proj_dir / "decisions"
+    if resolve_contained_path(proj_dir, dec_dir, trusted_root=VAULT_DIR, must_exist=False) is None:
+        print(f"Refusing to create decisions directory outside authorized vault: {dec_dir}", file=sys.stderr)
+        return 1
+    dec_dir.mkdir(parents=True, exist_ok=True)
 
     atomic_write(
         proj_dir / "INVARIANTS.md",

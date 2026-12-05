@@ -35,28 +35,29 @@ def run_measured(
     env: dict[str, str],
     cwd: Path | None = None,
 ) -> dict[str, Any]:
-    t0 = time.perf_counter()
-    proc = subprocess.Popen(
-        cmd,
-        env=env,
-        cwd=str(cwd) if cwd else None,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    assert proc.stdout is not None and proc.stderr is not None
-    stdout_bytes = proc.stdout.read()
-    stderr_bytes = proc.stderr.read()
-    _, status, rusage = os.wait4(proc.pid, 0)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    if os.WIFEXITED(status):
-        rc = os.WEXITSTATUS(status)
-    elif os.WIFSIGNALED(status):
-        rc = -os.WTERMSIG(status)
-    else:
-        rc = 1
-    proc.returncode = rc
-    proc.stdout.close()
-    proc.stderr.close()
+    """Run `cmd` without pipe-deadlock risk while capturing exact wait4 peak RSS and CPU time."""
+    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            cwd=str(cwd) if cwd else None,
+            stdout=out_f,
+            stderr=err_f,
+        )
+        _, status, rusage = os.wait4(proc.pid, 0)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if os.WIFEXITED(status):
+            rc = os.WEXITSTATUS(status)
+        elif os.WIFSIGNALED(status):
+            rc = -os.WTERMSIG(status)
+        else:
+            rc = 1
+        proc.returncode = rc
+        out_f.seek(0)
+        err_f.seek(0)
+        stdout_bytes = out_f.read()
+        stderr_bytes = err_f.read()
     return {
         "rc": rc,
         "elapsed_ms": round(elapsed_ms, 2),
@@ -79,9 +80,14 @@ def repeat_measured(
     samples = [run_measured(cmd, env, cwd=cwd) for _ in range(runs)]
     times = [s["elapsed_ms"] for s in samples]
     rss = [s["peak_rss_kb"] for s in samples]
+    rcs = [s["rc"] for s in samples]
+    failed_runs = sum(1 for r in rcs if r != 0)
+    first_err_rc = next((r for r in rcs if r != 0), 0)
     return {
         "runs": runs,
-        "rc": samples[-1]["rc"],
+        "rc": first_err_rc,
+        "failed_runs": failed_runs,
+        "rcs": rcs,
         "median_ms": round(statistics.median(times), 2),
         "min_ms": round(min(times), 2),
         "max_ms": round(max(times), 2),
@@ -329,9 +335,12 @@ def main() -> int:
                 encoding="utf-8",
             )
             inc_changed_samples.append(run_measured([*cli, "index", "--quiet"], env))
+        idx_changed_rcs = [s["rc"] for s in inc_changed_samples]
         idx_changed = {
             "runs": args.runs,
-            "rc": inc_changed_samples[-1]["rc"],
+            "rc": next((r for r in idx_changed_rcs if r != 0), 0),
+            "failed_runs": sum(1 for r in idx_changed_rcs if r != 0),
+            "rcs": idx_changed_rcs,
             "median_ms": round(statistics.median(s["elapsed_ms"] for s in inc_changed_samples), 2),
             "min_ms": round(min(s["elapsed_ms"] for s in inc_changed_samples), 2),
             "max_ms": round(max(s["elapsed_ms"] for s in inc_changed_samples), 2),
@@ -346,9 +355,12 @@ def main() -> int:
             old_t = time.time() - 600
             os.utime(idx_db, (old_t, old_t))
             stale_samples.append(run_measured([*cli, "recall", "WIKI_DOC_MIDDLE_MARKER", "--project", "alpha"], env))
+        stale_rcs = [s["rc"] for s in stale_samples]
         recall_stale = {
             "runs": args.runs,
-            "rc": stale_samples[-1]["rc"],
+            "rc": next((r for r in stale_rcs if r != 0), 0),
+            "failed_runs": sum(1 for r in stale_rcs if r != 0),
+            "rcs": stale_rcs,
             "median_ms": round(statistics.median(s["elapsed_ms"] for s in stale_samples), 2),
             "min_ms": round(min(s["elapsed_ms"] for s in stale_samples), 2),
             "max_ms": round(max(s["elapsed_ms"] for s in stale_samples), 2),
@@ -442,6 +454,7 @@ def main() -> int:
                 "docs_by_project": docs_by_project,
                 "db_bytes": real_idx_db.stat().st_size,
                 "index_full": {
+                    "rc": r_full["rc"],
                     "elapsed_ms": r_full["elapsed_ms"],
                     "peak_rss_kb": r_full["peak_rss_kb"],
                     "user_cpu_ms": r_full["user_cpu_ms"],
@@ -452,11 +465,33 @@ def main() -> int:
                 "recall_hot_knowledge": r_rec,
             }
 
+    failed_ops: list[str] = []
+    syn = report["synthetic"]
+    for op_name in (
+        "index_full",
+        "index_incremental_noop",
+        "index_incremental_changed",
+        "brief",
+        "recall_hot",
+        "recall_stale_refresh",
+        "show_adr",
+        "show_wiki_section",
+    ):
+        if int(syn[op_name].get("rc", 0)) != 0:
+            failed_ops.append(f"synthetic.{op_name}")
+    if "real_corpus_isolated" in report:
+        rcorp = report["real_corpus_isolated"]
+        for op_name in ("index_full", "index_incremental_noop", "brief_knowledge", "recall_hot_knowledge"):
+            if int(rcorp[op_name].get("rc", 0)) != 0:
+                failed_ops.append(f"real_corpus_isolated.{op_name}")
+    report["all_ok"] = len(failed_ops) == 0
+    report["failed_operations"] = failed_ops
+
     out_str = json.dumps(report, indent=2)
     if args.out:
         Path(args.out).write_text(out_str + "\n", encoding="utf-8")
     print(out_str)
-    return 0
+    return 0 if report["all_ok"] else 1
 
 
 if __name__ == "__main__":

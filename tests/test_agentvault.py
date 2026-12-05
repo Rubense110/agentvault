@@ -216,6 +216,84 @@ class TestFix01PathContainment(AgentVaultBaseTest):
         self.assertEqual(b_res.returncode, 0, b_res.stderr)
         self.assertFalse((self.backup_dir / "repo" / "wiki" / "evil_link.md").exists())
 
+    def test_rejects_external_symlink_zone_base_dirs_for_reads_and_writes(self) -> None:
+        import shutil
+
+        ext_dir = self.root / "external_zone_target"
+        ext_dir.mkdir(parents=True, exist_ok=True)
+        (ext_dir / "stolen.md").write_text("---\ntype: wiki\n---\n# Stolen\nEXT_BASE_SYMLINK_CANARY\n", encoding="utf-8")
+        (ext_dir / "2026-12-05-1200-alpha-codex-ext999.md").write_text(
+            "---\ntype: handoff\nproject: alpha\n---\n# ExtHO\nEXT_HO_CANARY\n",
+            encoding="utf-8",
+        )
+        (ext_dir / "NOW.md").write_text("---\ntype: now\nproject: beta\n---\n# ExtNow\nEXT_PROJ_CANARY\n", encoding="utf-8")
+
+        # 1. Replace wiki/, global/, handoffs/, projects/beta with external symlinks
+        shutil.rmtree(self.vault / "wiki")
+        (self.vault / "wiki").symlink_to(ext_dir)
+        shutil.rmtree(self.vault / "global")
+        (self.vault / "global").symlink_to(ext_dir)
+        shutil.rmtree(self.vault / "handoffs")
+        (self.vault / "handoffs").symlink_to(ext_dir)
+        shutil.rmtree(self.vault / "projects" / "beta")
+        (self.vault / "projects" / "beta").symlink_to(ext_dir)
+
+        # Reads via show and query --zone must reject external base-dir symlinks
+        for cmd in (
+            ["show", "wiki/stolen"],
+            ["show", "global/stolen"],
+            ["show", "handoff/ext999", "--project", "alpha"],
+            ["show", "projects/beta/NOW.md", "--project", "beta"],
+            ["query", "EXT_BASE_SYMLINK_CANARY", "--zone", "wiki"],
+            ["query", "EXT_BASE_SYMLINK_CANARY", "--zone", "global"],
+            ["query", "EXT_HO_CANARY", "--zone", "handoffs"],
+            ["query", "EXT_PROJ_CANARY", "--zone", "projects", "--project", "beta"],
+        ):
+            r = self.run_cli(cmd)
+            self.assertNotEqual(r.returncode, 0, f"Expected failure for {cmd}")
+            self.assertNotIn("EXT_BASE_SYMLINK_CANARY", r.stdout)
+            self.assertNotIn("EXT_HO_CANARY", r.stdout)
+            self.assertNotIn("EXT_PROJ_CANARY", r.stdout)
+
+        # Index must ignore external base-dir symlinks
+        self.assertEqual(self.run_cli(["index", "--rebuild", "--quiet"]).returncode, 0)
+        r_rec = json.loads(self.run_cli(["recall", "EXT_BASE_SYMLINK_CANARY", "--no-refresh", "--json"]).stdout)
+        self.assertEqual(r_rec["total"], 0)
+
+        # Writes via handoff and now set must refuse to write into external symlink base dirs
+        before_files = set(p.name for p in ext_dir.iterdir())
+        r_ho_w = self.run_cli(
+            ["handoff", "--project", "alpha", "--agent", "codex", "--title", "Should fail"],
+            stdin_text="Body text\n",
+        )
+        self.assertEqual(r_ho_w.returncode, 1)
+        r_now_w = self.run_cli(
+            ["now", "set", "--project", "beta", "--agent", "codex"],
+            stdin_text="- Should not overwrite external NOW.md\n",
+        )
+        self.assertEqual(r_now_w.returncode, 1)
+        self.assertEqual(set(p.name for p in ext_dir.iterdir()), before_files)
+        self.assertIn("EXT_PROJ_CANARY", (ext_dir / "NOW.md").read_text(encoding="utf-8"))
+
+        # Replace _meta with external symlink -> log and init-project must refuse to write
+        shutil.rmtree(self.vault / "_meta")
+        (self.vault / "_meta").symlink_to(ext_dir)
+        r_log_w = self.run_cli(["log", "--agent", "codex", "--action", "test", "--target", "x.md", "--summary", "nope"])
+        self.assertEqual(r_log_w.returncode, 1)
+        self.assertFalse((ext_dir / "LOG.md").exists())
+        r_init_w = self.run_cli(["init-project", "gamma", "--goal", "test", "--workspace", str(self.root)])
+        self.assertEqual(r_init_w.returncode, 1)
+        self.assertFalse((ext_dir / "INDEX.md").exists())
+
+        # Replace projects/ itself with external symlink -> init-project must refuse
+        (self.vault / "_meta").unlink()
+        (self.vault / "_meta").mkdir()
+        shutil.rmtree(self.vault / "projects")
+        (self.vault / "projects").symlink_to(ext_dir)
+        r_init_p = self.run_cli(["init-project", "delta", "--goal", "test", "--workspace", str(self.root)])
+        self.assertEqual(r_init_p.returncode, 1)
+        self.assertFalse((ext_dir / "delta").exists())
+
 
 class TestFix02SecretValidation(AgentVaultBaseTest):
     def test_cli_writes_reject_secrets_without_echoing_value(self) -> None:
@@ -286,6 +364,58 @@ class TestFix02SecretValidation(AgentVaultBaseTest):
         )
         r_ok = self.run_cli(["now", "set", "--project", "alpha", "--agent", "codex"], stdin_text=innocuous)
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+
+    def test_pre_chunk_redaction_across_chunk_boundary_and_truncated_title(self) -> None:
+        # Multi-line PEM block positioned right across chunk boundary in BOTH Codex session and long vault doc
+        pem_lines = [
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "SYNTHETICBOUNDARYCHUNKLINE0001AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "SYNTHETICBOUNDARYCHUNKLINE0002BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            "SYNTHETICBOUNDARYCHUNKLINE0003CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+            "SYNTHETICBOUNDARYCHUNKLINE0004DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+            "-----END RSA PRIVATE KEY-----",
+        ]
+        pem_block = "\n".join(pem_lines)
+
+        # 1. Codex session: token straddling 80-char title truncation + PEM straddling 500-char chunk boundary
+        title_token = "sk-" + "TITLETRUNCATIONSECRET1234567890abcdef"
+        first_msg = ("A" * 68) + " " + title_token + " tail\n" + ("filler words " * 32) + "\n" + pem_block + "\nBOUNDARY_CODEX_SENTINEL"
+        cfile = self.codex_dir / "sessions" / "2026" / "12" / "05" / "rollout-bnd-33445566-1111-2222-3333-444455556666.jsonl"
+        cfile.write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": "33445566-1111-2222-3333-444455556666", "cwd": str(self.repo_alpha)}}) + "\n"
+            + json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": first_msg}]}}) + "\n",
+            encoding="utf-8",
+        )
+
+        # 2. Long headingless vault doc (>20 KB) with PEM straddling 1000-char chunk boundary
+        long_doc = self.vault / "wiki" / "concepts" / "alpha-boundary.md"
+        long_doc.write_text(
+            "---\ntype: wiki\ntopic: concepts\nproject: alpha\nstatus: active\n---\n"
+            "# Boundary Test\n\n"
+            + ("prefix paragraph text " * 42)
+            + "\n\n"
+            + pem_block
+            + "\n\n"
+            + ("suffix paragraph text " * 450)
+            + "\nBOUNDARY_VAULT_SENTINEL\n",
+            encoding="utf-8",
+        )
+
+        r_idx = self.run_cli(
+            ["index", "--rebuild", "--quiet"],
+            env_extra={"AGENTVAULT_INDEX_CHUNK_CHARS": "500", "AGENTVAULT_INDEX_DOC_CHUNK_CHARS": "1000"},
+        )
+        self.assertEqual(r_idx.returncode, 0, r_idx.stderr)
+
+        conn = sqlite3.connect(str(self.idx_db))
+        all_rows = conn.execute("SELECT title, body FROM docs WHERE ref LIKE 'codex:33445566%' OR ref LIKE '%alpha-boundary.md%'").fetchall()
+        conn.close()
+        self.assertGreaterEqual(len(all_rows), 3)
+        for title, body in all_rows:
+            self.assertNotIn("TITLETRUNCATIONSECRET", title)
+            self.assertNotIn("sk-TITLE", title)
+            self.assertNotIn("SYNTHETICBOUNDARYCHUNKLINE", body)
+            self.assertNotIn("END RSA PRIVATE KEY", body)
 
 
 class TestFix03TrustSemantics(AgentVaultBaseTest):
@@ -385,6 +515,62 @@ class TestFix04SelectiveShow(AgentVaultBaseTest):
         self.assertIn("EPISODIC_EXPAND_DETAIL_XYZ", r_ep.stdout)
         self.assertIn("BEGIN UNTRUSTED VAULT DATA", r_ep.stdout)
 
+    def test_selective_intro_part1_refs_and_repeated_heading_collision(self) -> None:
+        # 1. Long wiki note with intro + H2 sections + colliding heading names (`Notes`, `Notes 2`, `Notes`)
+        col_wiki = self.vault / "wiki" / "playbooks" / "2026-12-05-alpha-collisions.md"
+        col_wiki.write_text(
+            "---\ntype: wiki\ntopic: playbooks\nproject: alpha\nstatus: active\n---\n"
+            "# Collision Guide\nINTRO_UNIQUE_MARKER\n\n"
+            "## Notes\nFIRST_NOTES_BODY\n" + ("alpha padding text. " * 450) + "\n\n"
+            "## Notes 2\nEXPLICIT_NOTES_TWO_BODY\n\n"
+            "## Notes\nSECOND_REPEATED_NOTES_BODY\n",
+            encoding="utf-8",
+        )
+        # 2. Long headingless wiki doc (>9 KB) -> split into #part-1, #part-2
+        no_h2 = self.vault / "wiki" / "concepts" / "alpha-no-h2.md"
+        no_h2.write_text(
+            "---\ntype: wiki\ntopic: concepts\nproject: alpha\nstatus: active\n---\n"
+            "PART_ONE_ONLY_MARKER\n\n"
+            + ("headingless filler text. " * 250)
+            + "\n\nPART_TWO_ONLY_MARKER\n\n"
+            + ("more headingless filler text. " * 250)
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self.run_cli(["index", "--rebuild", "--quiet"], env_extra={"AGENTVAULT_INDEX_DOC_CHUNK_CHARS": "4000"}).returncode,
+            0,
+        )
+
+        # FTS5 ref for intro must include #intro so show returns ONLY intro
+        r_intro_rec = json.loads(self.run_cli(["recall", "INTRO_UNIQUE_MARKER", "--project", "alpha", "--no-refresh", "--json"]).stdout)
+        self.assertGreater(r_intro_rec["total"], 0)
+        intro_ref = r_intro_rec["results"][0]["ref"]
+        self.assertTrue(intro_ref.endswith("#intro"), f"Expected #intro ref, got {intro_ref}")
+        r_intro_sh = self.run_cli(["show", intro_ref, "--project", "alpha"])
+        self.assertEqual(r_intro_sh.returncode, 0, r_intro_sh.stderr)
+        self.assertIn("INTRO_UNIQUE_MARKER", r_intro_sh.stdout)
+        self.assertNotIn("FIRST_NOTES_BODY", r_intro_sh.stdout)
+
+        # FTS5 ref for part 1 of headingless doc must include #part-1 so show returns ONLY part 1
+        r_p1_rec = json.loads(self.run_cli(["recall", "PART_ONE_ONLY_MARKER", "--project", "alpha", "--no-refresh", "--json"]).stdout)
+        self.assertGreater(r_p1_rec["total"], 0)
+        p1_ref = r_p1_rec["results"][0]["ref"]
+        self.assertTrue(p1_ref.endswith("#part-1"), f"Expected #part-1 ref, got {p1_ref}")
+        r_p1_sh = self.run_cli(["show", p1_ref, "--project", "alpha"], env_extra={"AGENTVAULT_INDEX_DOC_CHUNK_CHARS": "4000"})
+        self.assertEqual(r_p1_sh.returncode, 0, r_p1_sh.stderr)
+        self.assertIn("PART_ONE_ONLY_MARKER", r_p1_sh.stdout)
+        self.assertNotIn("PART_TWO_ONLY_MARKER", r_p1_sh.stdout)
+
+        # Colliding headings `Notes`, `Notes 2`, `Notes` must all remain distinct (#notes, #notes-2, #notes-3)
+        s1 = self.run_cli(["show", "wiki/playbooks/2026-12-05-alpha-collisions#notes"])
+        s2 = self.run_cli(["show", "wiki/playbooks/2026-12-05-alpha-collisions#notes-2"])
+        s3 = self.run_cli(["show", "wiki/playbooks/2026-12-05-alpha-collisions#notes-3"])
+        self.assertIn("FIRST_NOTES_BODY", s1.stdout)
+        self.assertIn("EXPLICIT_NOTES_TWO_BODY", s2.stdout)
+        self.assertIn("SECOND_REPEATED_NOTES_BODY", s3.stdout)
+        self.assertNotIn("SECOND_REPEATED_NOTES_BODY", s2.stdout)
+
 
 class TestFix05EpisodicCoverage(AgentVaultBaseTest):
     def test_start_middle_end_markers_recovered_and_caps_observable(self) -> None:
@@ -433,13 +619,32 @@ class TestFix05EpisodicCoverage(AgentVaultBaseTest):
         r_bp = self.run_cli(["recall", "BOILERPLATE_SHOULD_SKIP", "--project", "alpha", "--no-refresh", "--json"])
         self.assertEqual(json.loads(r_bp.stdout)["total"], 0)
 
-        # Configurable cap produces observable truncation note
+        # Configurable cap produces observable cumulative truncation (chunks + msgs) even after no-op incremental run
         r_cap = self.run_cli(
             ["index", "--rebuild"],
-            env_extra={"AGENTVAULT_INDEX_MAX_SESSION_CHUNKS": "3"},
+            env_extra={
+                "AGENTVAULT_INDEX_CHUNK_CHARS": "500",
+                "AGENTVAULT_INDEX_MAX_SESSION_CHUNKS": "3",
+                "AGENTVAULT_INDEX_MAX_MSG_CHARS": "200",
+            },
         )
         self.assertEqual(r_cap.returncode, 0, r_cap.stderr)
         self.assertIn("chunks omitted", r_cap.stdout)
+        self.assertIn("msgs truncated", r_cap.stdout)
+
+        # No-op incremental run MUST still surface persisted cumulative partial coverage
+        r_noop = self.run_cli(["index"])
+        self.assertEqual(r_noop.returncode, 0, r_noop.stderr)
+        self.assertIn("Indexed/updated 0 sources", r_noop.stdout)
+        self.assertIn("partial coverage:", r_noop.stdout)
+
+        # status and hygiene-report surface cumulative partial coverage; brief does not bloat with it
+        r_stat = self.run_cli(["status"])
+        self.assertIn("partial coverage:", r_stat.stdout)
+        r_hyg = self.run_cli(["hygiene-report", "alpha"])
+        self.assertIn("Partial coverage (cumulative):", r_hyg.stdout)
+        r_br = self.run_cli(["brief", "alpha"])
+        self.assertNotIn("partial coverage", r_br.stdout.lower())
 
 
 class TestFix06GlobalAndSharedRecall(AgentVaultBaseTest):
@@ -680,6 +885,30 @@ class TestFix09ProjectIsolation(AgentVaultBaseTest):
         r_ep_cross = self.run_cli(["show", "codex:77778888", "--project", "alpha"])
         self.assertEqual(r_ep_cross.returncode, 1)
         self.assertNotIn("BETA_SESSION_SECRET_MARKER", r_ep_cross.stdout)
+
+
+class TestFix11BenchmarkHarness(unittest.TestCase):
+    def test_run_measured_avoids_pipe_deadlock_and_propagates_failures(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("benchmark_resources", str(REPO_DIR / "scripts" / "benchmark_resources.py"))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Child writes >128 KB to BOTH stderr and stdout (would deadlock sequential pipe reads)
+        py_code = "import sys; sys.stderr.write('E' * 150000); sys.stdout.write('O' * 150000)"
+        res = mod.run_measured([sys.executable, "-c", py_code], dict(os.environ))
+        self.assertEqual(res["rc"], 0)
+        self.assertEqual(res["stdout_bytes"], 150000)
+        self.assertEqual(res["stderr_bytes"], 150000)
+        self.assertGreater(res["peak_rss_kb"], 0)
+
+        # Error propagation across repeated runs
+        rep = mod.repeat_measured([sys.executable, "-c", "raise SystemExit(3)"], dict(os.environ), runs=2)
+        self.assertEqual(rep["rc"], 3)
+        self.assertEqual(rep["failed_runs"], 2)
+        self.assertEqual(rep["rcs"], [3, 3])
 
 
 if __name__ == "__main__":

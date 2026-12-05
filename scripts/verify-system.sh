@@ -476,7 +476,7 @@ if printf '%s' "$V25_JSON" | jq -e '
    && [[ "$V25_SH_PB" == *"Closed Case Study"* && "$V25_SH_PB" == *"tail_sentinel_beyond_24k_cutoff"* && "$V25_SH_PB" != *"alpha filler sentence."* ]]; then
     ok "v2.5.2 verify/brief/show checks passed (8KB soft brief + info downgrade, 0 BRANCH_MISMATCH_PATH on origin/main, worktree cap, ADR pinning, playbook 3/4 cap, global systems, WIKI_BUDGET_ADVISORY, clean --hop1-only, real selective #fragment show)"
 else
-    fail "v2.5.1 verify/brief/show checks failed"
+    fail "v2.5.2 verify/brief/show checks failed"
 fi
 
 # 2h3. now set: valid write, >1500 B budget rejection, secret rejection
