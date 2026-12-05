@@ -294,6 +294,29 @@ class TestFix01PathContainment(AgentVaultBaseTest):
         self.assertEqual(r_init_p.returncode, 1)
         self.assertFalse((ext_dir / "delta").exists())
 
+    def test_brief_containment_for_invariants_now_state_and_meta_index(self) -> None:
+        ext_file = self.root / "outside_brief_secret.md"
+        ext_file.write_text("# Outside\nOUTSIDE_BRIEF_CANARY_777\n", encoding="utf-8")
+
+        # Replace INVARIANTS.md, NOW.md, and legacy STATE.md with escaping symlinks
+        (self.vault / "projects" / "beta" / "INVARIANTS.md").unlink()
+        (self.vault / "projects" / "beta" / "INVARIANTS.md").symlink_to(ext_file)
+        (self.vault / "projects" / "beta" / "NOW.md").unlink()
+        (self.vault / "projects" / "beta" / "NOW.md").symlink_to(ext_file)
+        (self.vault / "projects" / "beta" / "STATE.md").symlink_to(ext_file)
+
+        r_br = self.run_cli(["brief", "beta"])
+        self.assertEqual(r_br.returncode, 0, r_br.stderr)
+        self.assertNotIn("OUTSIDE_BRIEF_CANARY_777", r_br.stdout)
+
+        # Replace _meta/INDEX.md with escaping symlink and run `brief` with no project
+        (self.vault / "_meta" / "INDEX.md").unlink()
+        (self.vault / "_meta" / "INDEX.md").symlink_to(ext_file)
+        r_br_none = self.run_cli(["brief"])
+        self.assertEqual(r_br_none.returncode, 0, r_br_none.stderr)
+        self.assertNotIn("OUTSIDE_BRIEF_CANARY_777", r_br_none.stdout)
+        self.assertIn("missing or unauthorized", r_br_none.stdout)
+
 
 class TestFix02SecretValidation(AgentVaultBaseTest):
     def test_cli_writes_reject_secrets_without_echoing_value(self) -> None:
@@ -570,6 +593,52 @@ class TestFix04SelectiveShow(AgentVaultBaseTest):
         self.assertIn("EXPLICIT_NOTES_TWO_BODY", s2.stdout)
         self.assertIn("SECOND_REPEATED_NOTES_BODY", s3.stdout)
         self.assertNotIn("SECOND_REPEATED_NOTES_BODY", s2.stdout)
+
+    def test_index_show_chunk_parity_with_redacted_block_and_extractor_version_invalidation(self) -> None:
+        # Large multi-line PEM block (>2,200 chars) inside a section whose unredacted size exceeds chunk_chars
+        # (1000) while redacted size fits in 1 chunk — verifies 1:1 chunk-boundary parity between index & show.
+        big_pem = (
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            + ("MIIESYNTHETICPARITYLINE1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ12345\n" * 40)
+            + "-----END RSA PRIVATE KEY-----"
+        )
+        parity_doc = self.vault / "wiki" / "playbooks" / "2026-12-05-alpha-parity.md"
+        parity_doc.write_text(
+            "---\ntype: wiki\ntopic: playbooks\nproject: alpha\nstatus: active\n---\n"
+            "# Parity Doc\n\n"
+            "## Lead Pad\n" + ("lead filler sentence. " * 420) + "\n\n"
+            "## Secret Section\n"
+            f"{big_pem}\n\n"
+            "PARITY_PART1_MARKER " + ("part one words " * 45) + "\n\n"
+            "PARITY_PART2_MARKER " + ("part two words " * 45) + "\n",
+            encoding="utf-8",
+        )
+        env_chunk = {"AGENTVAULT_INDEX_DOC_CHUNK_CHARS": "1000"}
+        self.assertEqual(self.run_cli(["index", "--rebuild", "--quiet"], env_extra=env_chunk).returncode, 0)
+
+        rec = json.loads(
+            self.run_cli(["recall", "PARITY_PART2_MARKER", "--project", "alpha", "--no-refresh", "--json"]).stdout
+        )
+        self.assertGreater(rec["total"], 0)
+        emitted_ref = rec["results"][0]["ref"]
+        sh = self.run_cli(["show", emitted_ref, "--project", "alpha"], env_extra=env_chunk)
+        self.assertEqual(sh.returncode, 0, sh.stderr)
+        self.assertIn("PARITY_PART2_MARKER", sh.stdout)
+        self.assertNotIn("SYNTHETICPARITYLINE", sh.stdout)
+
+        # Simulate an older extractor version in schema_meta -> next incremental `index` MUST auto-rebuild
+        conn = sqlite3.connect(str(self.idx_db))
+        conn.execute("UPDATE schema_meta SET value = '1' WHERE key = 'extractor_version'")
+        conn.commit()
+        conn.close()
+
+        r_auto = self.run_cli(["index"])
+        self.assertEqual(r_auto.returncode, 0, r_auto.stderr)
+        self.assertNotIn("Indexed/updated 0 sources", r_auto.stdout)
+        conn = sqlite3.connect(str(self.idx_db))
+        ext_ver = conn.execute("SELECT value FROM schema_meta WHERE key = 'extractor_version'").fetchone()[0]
+        conn.close()
+        self.assertEqual(ext_ver, "3")
 
 
 class TestFix05EpisodicCoverage(AgentVaultBaseTest):

@@ -1172,15 +1172,19 @@ def render_brief(
 ) -> tuple[str, dict[str, Any]]:
     proj_dir = vault / "projects" / project
     git_info = collect_live_git_truth(repo)
-    adr_dag = load_adrs(proj_dir)
+    adr_dag = load_adrs(proj_dir, vault=vault)
 
     inv_path = proj_dir / "INVARIANTS.md"
     now_path = proj_dir / "NOW.md"
     state_path = proj_dir / "STATE.md"
 
+    inv_ok = resolve_contained_path(proj_dir, inv_path, trusted_root=vault, must_exist=True) is not None and inv_path.is_file()
+    now_ok = resolve_contained_path(proj_dir, now_path, trusted_root=vault, must_exist=True) is not None and now_path.is_file()
+    state_ok = resolve_contained_path(proj_dir, state_path, trusted_root=vault, must_exist=True) is not None and state_path.is_file()
+
     # INVARIANTS.md + NOW.md (or graceful fallback to capped legacy STATE.md)
-    if inv_path.is_file() or now_path.is_file():
-        if inv_path.is_file():
+    if inv_ok or now_ok:
+        if inv_ok:
             inv_meta, inv_body = parse_frontmatter(inv_path.read_text(encoding="utf-8", errors="replace"))
             inv_date = inv_meta.get("updated_at") or inv_meta.get("updated")
             inv_upd = f" (updated {inv_date})" if inv_date else ""
@@ -1188,14 +1192,14 @@ def render_brief(
         else:
             sec_inv = f"## 2. Invariants\n- (missing projects/{project}/INVARIANTS.md)"
 
-        if now_path.is_file():
+        if now_ok:
             now_meta, now_body = parse_frontmatter(now_path.read_text(encoding="utf-8", errors="replace"))
             now_date = now_meta.get("updated_at") or now_meta.get("updated")
             now_upd = f" (updated {now_date})" if now_date else ""
             sec_now = f"## 3. Current Focus (NOW){now_upd}\n{_strip_leading_h1(now_body)}"
         else:
             sec_now = f"## 3. Current Focus (NOW)\n- (missing projects/{project}/NOW.md)"
-    elif state_path.is_file():
+    elif state_ok:
         st_meta, st_body = parse_frontmatter(state_path.read_text(encoding="utf-8", errors="replace"))
         st_date = st_meta.get("updated_at") or st_meta.get("updated")
         st_upd = f" (updated {st_date})" if st_date else ""
@@ -1248,7 +1252,7 @@ def render_brief(
 
     # Auto-Indexed Reference Map
     wiki_items = collect_wiki_index(vault, project=project)
-    exp_headings = collect_experiment_headings(proj_dir)
+    exp_headings = collect_experiment_headings(proj_dir, vault=vault)
     latest_ho = collect_latest_handoff(vault, project)
 
     def build_ref_section(include_handoff_snippet: bool = True, max_playbooks: int = 3) -> str:
@@ -1361,7 +1365,11 @@ def cmd_brief(args: argparse.Namespace) -> int:
         print(f"Vault: {VAULT_DIR}")
         print("Detected project: (none — pass project slug explicitly: `agentvault brief <project>`)")
         print("\n--- _meta/INDEX.md ---")
-        print(read_capped(VAULT_DIR / "_meta" / "INDEX.md", 80))
+        idx_path = VAULT_DIR / "_meta" / "INDEX.md"
+        if resolve_contained_path(VAULT_DIR / "_meta", idx_path, trusted_root=VAULT_DIR, must_exist=True) is not None:
+            print(read_capped(idx_path, 80))
+        else:
+            print(f"(missing or unauthorized: {idx_path})")
         print(UNTRUSTED_END)
         return 0
 
@@ -1748,8 +1756,12 @@ def _parse_markdown_h2_sections(
 
 
 def _extract_exp_section(text: str, exp_id: str, part_num: int | None = None) -> tuple[bool, str, str, int, int]:
-    """Extract a specific ## EXP-NNN section (and optional -pK chunk) from EXPERIMENTS.md."""
-    _, body = parse_frontmatter(text)
+    """Extract a specific ## EXP-NNN section (and optional -pK chunk) from EXPERIMENTS.md.
+
+    Uses redacted body when resolving chunked parts to guarantee 1:1 chunk-boundary parity with `_extract_vault_docs`.
+    """
+    _, raw_body = parse_frontmatter(text)
+    body = redact_secrets(raw_body) if part_num is not None else raw_body
     lines = body.splitlines()
     start_idx = None
     end_idx = len(lines)
@@ -1809,7 +1821,10 @@ def _show_file_or_fragment(
 
     chunk_chars = _int_env("AGENTVAULT_INDEX_DOC_CHUNK_CHARS", 14000, min_val=1000)
     max_chunks = _int_env("AGENTVAULT_INDEX_MAX_DOC_CHUNKS", 64, min_val=1)
-    parsed = _parse_markdown_h2_sections(body, section_chunk_chars=chunk_chars, max_doc_chunks=max_chunks)
+    # Match `_extract_vault_docs` pre-chunking redaction so slugs & sub-chunk boundaries have 1:1 parity
+    redacted_body = redact_secrets(body)
+    doc_title = redact_secrets(doc_title)
+    parsed = _parse_markdown_h2_sections(redacted_body, section_chunk_chars=chunk_chars, max_doc_chunks=max_chunks)
     rec = parsed["fragments"].get(frag_clean.lower()) or parsed["fragments"].get(slugify(frag_clean))
     if not rec:
         avail = parsed["ordered_frags"][:10]
@@ -3194,6 +3209,7 @@ def cmd_now_set(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 INDEX_SCHEMA_VERSION = "2"
+INDEX_EXTRACTOR_VERSION = "3"
 
 
 def _index_db_has_current_schema(db_path: Path) -> bool:
@@ -3202,10 +3218,14 @@ def _index_db_has_current_schema(db_path: Path) -> bool:
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         try:
-            row = conn.execute(
-                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
-            ).fetchone()
-            if not row or str(row[0]) != INDEX_SCHEMA_VERSION:
+            meta_rows = dict(
+                conn.execute(
+                    "SELECT key, value FROM schema_meta WHERE key IN ('schema_version', 'extractor_version')"
+                ).fetchall()
+            )
+            if str(meta_rows.get("schema_version") or "") != INDEX_SCHEMA_VERSION:
+                return False
+            if str(meta_rows.get("extractor_version") or "") != INDEX_EXTRACTOR_VERSION:
                 return False
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(docs)").fetchall()}
             return "shared_projects" in cols
@@ -3289,6 +3309,10 @@ def _open_index_db(db_path: Path, rebuild: bool = False) -> sqlite3.Connection:
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
         (INDEX_SCHEMA_VERSION,),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('extractor_version', ?)",
+        (INDEX_EXTRACTOR_VERSION,),
     )
     conn.commit()
     if db_path.exists():
