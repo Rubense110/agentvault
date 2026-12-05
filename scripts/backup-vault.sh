@@ -56,16 +56,33 @@ for root, dirs, files in os.walk(dst, topdown=False):
         if not (src / rel / d).is_dir():
             shutil.rmtree(r / d)
 
-# Copy current files from src
-for root, dirs, files in os.walk(src):
+# Copy current files from src (never follow symlinks into backup mirror)
+for root, dirs, files in os.walk(src, followlinks=False):
     r = Path(root)
-    dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+    safe_dirs = []
+    for d in dirs:
+        if d in SKIP_DIRS:
+            continue
+        dp_src = r / d
+        if dp_src.is_symlink():
+            print(f"[WARN] backup skipping symlink directory: {dp_src.relative_to(src)}", file=sys.stderr)
+            continue
+        safe_dirs.append(d)
+    dirs[:] = safe_dirs
     rel = r.relative_to(src)
     (dst / rel).mkdir(parents=True, exist_ok=True)
     for f in files:
         if f.endswith(SKIP_SUFFIXES) or f == "workspace.json" or f == "workspace-mobile.json":
             continue
         sp = r / f
+        if sp.is_symlink():
+            print(f"[WARN] backup skipping symlink file: {sp.relative_to(src)}", file=sys.stderr)
+            continue
+        try:
+            sp.resolve(strict=True).relative_to(src)
+        except (OSError, ValueError):
+            print(f"[WARN] backup skipping path outside vault: {sp.relative_to(src)}", file=sys.stderr)
+            continue
         dp = dst / rel / f
         if not dp.exists() or sp.stat().st_mtime_ns != dp.stat().st_mtime_ns or sp.stat().st_size != dp.stat().st_size:
             shutil.copy2(sp, dp)

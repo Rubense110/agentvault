@@ -34,6 +34,27 @@ def project_exists_in_vault(slug: str) -> bool:
     return any((proj_dir / fname).is_file() for fname in ("NOW.md", "INVARIANTS.md", "STATE.md"))
 
 
+def _git_primary_root_fast(wt_dir: Path) -> Path | None:
+    """Resolve primary repo root from a linked worktree `.git` file without spawning git."""
+    dot_git = wt_dir / ".git"
+    if not dot_git.is_file():
+        return None
+    try:
+        raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw.startswith("gitdir:"):
+            return None
+        gd = Path(raw.split(":", 1)[1].strip())
+        if not gd.is_absolute():
+            gd = (wt_dir / gd).resolve()
+        else:
+            gd = gd.resolve()
+        if gd.parent.name == "worktrees" and gd.parent.parent.name == ".git":
+            return gd.parent.parent.parent
+    except OSError:
+        return None
+    return None
+
+
 def inspect_workspace(cwd_str: str) -> tuple[str | None, Path | None, bool]:
     """Returns (slug, project_root, exists_in_vault)."""
     if not cwd_str:
@@ -44,7 +65,7 @@ def inspect_workspace(cwd_str: str) -> tuple[str | None, Path | None, bool]:
     if cur == VAULT_DIR or VAULT_DIR in cur.parents:
         return None, None, False
 
-    # 1. Explicit .agents/memory.json or Git root
+    # 1. Explicit .agents/memory.json or Git root (including linked worktrees)
     for parent in [cur, *cur.parents]:
         cfg = parent / ".agents" / "memory.json"
         if cfg.is_file():
@@ -57,7 +78,23 @@ def inspect_workspace(cwd_str: str) -> tuple[str | None, Path | None, bool]:
                 return None, None, False
         if (parent / ".git").exists():
             slug = slugify(parent.name)
-            return slug, parent, project_exists_in_vault(slug)
+            if project_exists_in_vault(slug):
+                return slug, parent, True
+            prim = _git_primary_root_fast(parent)
+            if prim is not None:
+                prim_cfg = prim / ".agents" / "memory.json"
+                if prim_cfg.is_file():
+                    try:
+                        data = json.loads(prim_cfg.read_text(encoding="utf-8"))
+                        if isinstance(data, dict) and data.get("project"):
+                            pslug = slugify(str(data["project"]))
+                            return pslug, parent, project_exists_in_vault(pslug)
+                    except Exception:
+                        pass
+                pslug = slugify(prim.name)
+                if project_exists_in_vault(pslug):
+                    return pslug, parent, True
+            return slug, parent, False
 
     # 2. Non-Git project workspace directly under ~/.t3/projects/<name> or ~/projects/<name>
     for root in PROJECT_ROOTS:
