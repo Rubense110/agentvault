@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Idempotently wires canonical ~/.agents/{AGENTS.md,skills/agent-memory}
+# into Codex, Google Antigravity (~/.gemini/config & T3 Code GEMINI_HOME),
+# OpenCode, and Claude Code, and installs ~/.local/bin/agentvault.
+set -euo pipefail
+
+REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+CANONICAL_AGENTS="$HOME/.agents/AGENTS.md"
+CANONICAL_SKILL="$HOME/.agents/skills/agent-memory"
+CANONICAL_HOOKS="$HOME/.agents/hooks.json"
+
+link_safe() {
+    local src="$1"
+    local dst="$2"
+    mkdir -p "$(dirname -- "$dst")"
+    if [ -L "$dst" ]; then
+        ln -sfn "$src" "$dst"
+    elif [ -e "$dst" ]; then
+        echo "[SKIP] Existing non-symlink file/dir preserved: $dst"
+        return 0
+    else
+        ln -s "$src" "$dst"
+    fi
+    echo "[OK]   $dst -> $src"
+}
+
+# 1. CLI wrappers in ~/.local/bin
+chmod +x "$REPO_DIR/bin/agentvault" "$REPO_DIR/scripts/"*.sh "$REPO_DIR/scripts/session-start-hook.py" 2>/dev/null || true
+link_safe "$REPO_DIR/bin/agentvault" "$HOME/.local/bin/agentvault"
+
+# 2. Codex CLI
+link_safe "$CANONICAL_AGENTS" "$HOME/.codex/AGENTS.md"
+link_safe "$CANONICAL_SKILL" "$HOME/.codex/skills/agent-memory"
+
+# 3. Google Antigravity (standard ~/.gemini/config)
+link_safe "$CANONICAL_AGENTS" "$HOME/.gemini/config/AGENTS.md"
+link_safe "$CANONICAL_AGENTS" "$HOME/.gemini/config/GEMINI.md"
+link_safe "$CANONICAL_SKILL" "$HOME/.gemini/config/skills/agent-memory"
+link_safe "$CANONICAL_HOOKS" "$HOME/.gemini/config/hooks.json"
+
+# 4. Google Antigravity inside T3 Code (all provider profile dirs under ~/.t3/userdata/providers/antigravity/*)
+if [ -d "$HOME/.t3/userdata/providers/antigravity" ]; then
+    for prof in "$HOME/.t3/userdata/providers/antigravity"/*; do
+        if [ -d "$prof/config" ]; then
+            link_safe "$CANONICAL_AGENTS" "$prof/config/AGENTS.md"
+            link_safe "$CANONICAL_AGENTS" "$prof/config/GEMINI.md"
+            link_safe "$CANONICAL_SKILL" "$prof/config/skills/agent-memory"
+            link_safe "$CANONICAL_HOOKS" "$prof/config/hooks.json"
+        fi
+    done
+fi
+
+# 5. OpenCode (future-ready)
+link_safe "$CANONICAL_AGENTS" "$HOME/.config/opencode/AGENTS.md"
+link_safe "$CANONICAL_SKILL" "$HOME/.config/opencode/skills/agent-memory"
+
+# 6. Claude Code (future-ready)
+link_safe "$CANONICAL_AGENTS" "$HOME/.claude/CLAUDE.md"
+link_safe "$CANONICAL_SKILL" "$HOME/.claude/skills/agent-memory"
+
+echo "[DONE] Multi-agent integrations wired cleanly."

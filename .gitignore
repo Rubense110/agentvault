@@ -1,0 +1,26 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local audit dumps, sandboxes, and telemetry scripts (host-specific — never commit)
+docs/redesign-audit-20261201/
+docs/v2-audit-20261204/
+scripts/redesign_audit/
+
+# Machine-local agent memory pointer (contains absolute host path)
+.agents/memory.json
+
+# Secrets, local runtime state, and databases
+.env
+.env.*
+*.env
+settings.json
+*.key
+*.pem
+*.db
+*.sqlite
+*.sqlite3
+*.tar.gz
+*.log
+.DS_Store

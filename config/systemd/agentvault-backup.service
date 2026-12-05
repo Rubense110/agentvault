@@ -1,0 +1,10 @@
+[Unit]
+Description=AgentVault Local Backup Snapshot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash /path/to/agentvault/scripts/backup-vault.sh
+Nice=15
+IOSchedulingClass=idle
+StandardOutput=journal
+StandardError=journal

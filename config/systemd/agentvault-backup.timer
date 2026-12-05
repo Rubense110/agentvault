@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic Local Backup Timer for AgentVault
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

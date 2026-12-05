@@ -1,0 +1,21 @@
+[Unit]
+Description=Self-hosted LiveSync CLI Daemon for AgentVault
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=%h/.local/share/agentvault-livesync/settings.json
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/livesync-cli %h/.local/share/agentvault-livesync --vault %h/agentvault --settings %h/.local/share/agentvault-livesync/settings.json daemon
+Restart=on-failure
+RestartSec=15
+TimeoutStartSec=300
+Nice=10
+MemoryMax=512M
+LimitNOFILE=65536
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

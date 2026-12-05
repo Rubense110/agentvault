@@ -1,0 +1,12 @@
+{
+  "agentvault-session-pointer": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 /path/to/agentvault/scripts/session-start-hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}
