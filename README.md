@@ -1,10 +1,10 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# AgentVault (`v2.5.1`) — Persistent Multi-Agent Memory
+# AgentVault (`v2.5.2`) — Persistent Multi-Agent Memory
 
-A persistent, shared, end-to-end encrypted (E2EE), provider-agnostic memory system for AI coding agents (**Codex**, **Google Antigravity** via T3 Code, and ready for **OpenCode** and **Claude Code**).
+A persistent, shared, provider-agnostic memory system for AI coding agents (**Codex**, **Google Antigravity** via T3 Code, and ready for **OpenCode** and **Claude Code**), with end-to-end encrypted (E2EE) remote sync via Self-hosted LiveSync.
 
-AgentVault combines a **4-zone Markdown vault** synced to **Obsidian** (via Self-hosted LiveSync + CouchDB), **live-computed Git truth**, a **zero-token local SQLite FTS5 episodic index**, and an **on-demand wiki authoring protocol** — implemented in pure Python 3 stdlib with zero background LLMs, zero vector databases, and zero external Python packages.
+AgentVault combines a **4-zone Markdown vault** (stored locally as plaintext Markdown for deterministic tool access and synced E2EE to **Obsidian** via Self-hosted LiveSync + CouchDB), **live-computed Git truth** (local refs; no automatic `git fetch`), a **zero-token local SQLite FTS5 episodic index**, and an **on-demand wiki authoring protocol** — implemented in pure Python 3 stdlib with zero background LLMs, zero vector databases, and zero external Python packages.
 
 ---
 
@@ -16,8 +16,8 @@ Most agent memory setups fail in two predictable ways:
 
 AgentVault solves both structurally (validated across 89+ real production sessions from `v1` → `v2.5.1`):
 - **Hop 1 (`agentvault brief`, `<= 8 KB`):** replaces manual status files with a materialized view combining live Git state (`GIT_OPTIONAL_LOCKS=0`), enduring rules (`INVARIANTS.md <= 3 KB`), a disposable focus card (`NOW.md <= 1.5 KB`), auto-derived active ADRs, and a compact reference map.
-- **Hop 2 (`agentvault recall` / `query`, 0 LLM tokens):** local SQLite FTS5 BM25 search over the vault (splitting `EXPERIMENTS.md` and long `wiki/` pages by `##` headings), Codex/Antigravity transcripts, and Git history — recovering unrecorded sessions instantaneously at zero token cost.
-- **Hop 3 (`agentvault show`):** targeted read of a single `ADR-NNN`, `EXP-NNN`, `wiki/<slug>[#section]`, or `handoff/<id>`, wrapped in explicit untrusted-data delimiters.
+- **Hop 2 (`agentvault recall` / `query`, 0 LLM tokens):** local SQLite FTS5 BM25 search over the vault (`EXPERIMENTS.md` and long `wiki/` pages split by `##` headings), chunked Codex/Antigravity transcripts, and Git history — recovering unrecorded sessions without local LLM inference (note: returned snippets still consume normal prompt tokens when read by the agent). Under `--project <slug>`, project-owned docs rank first while including relevant global/shared vault knowledge (`--strict-project` restricts strictly to project-owned docs).
+- **Hop 3 (`agentvault show`):** selective read of a single `ADR-NNN`, `EXP-NNN`, `wiki/<slug>[#section]`, `handoff/<id>`, vault FTS5 ref, or indexed episodic chunk (`codex:<id>[#cN]`, `antigravity:<id>[#cN]`, `git:<proj>@<sha>`), wrapped in untrusted-data delimiters. Missing fragments fail explicitly rather than dumping whole files.
 
 ---
 
@@ -55,7 +55,7 @@ AgentVault solves both structurally (validated across 89+ real production sessio
    - `wiki/systems/<tool>.md` (`<= 5 KB`, `project: global` if cross-project) for reusable tool/environment runbooks.
    - `wiki/playbooks/YYYY-MM-DD-<project>-<slug>.md` (`5–10 KB` target, `<= 14 KB` cap) for **closed** campaign/milestone case studies (work-in-progress stays in `NOW.md` + `handoff`, or `status: draft` only if explicitly requested).
 4. **Zero Unsolicited Consolidation ("Dreaming"):** `agentvault hygiene-report` is a deterministic, read-only, 0-token diagnostic — never auto-consolidates memory under fixed API/subscription quotas without explicit human approval.
-5. **Data-Only Prompt-Injection Boundary:** every retrieval command wraps output in untrusted-data delimiters; credentials, LiveSync `settings.json` (`0600`), and `episodic.db` (`0600`) live strictly outside the synced vault.
+5. **Cooperative Trust & Data-Only Mitigation:** AgentVault operates under a **cooperative single-user trust model** (not an OS sandbox). Retrieval commands wrap text output in untrusted-data delimiters (and emit `untrusted_data: true` + `trust_notice` in JSON) as a defense-in-depth mitigation against prompt injection — not an absolute guarantee. Credentials, LiveSync `settings.json` (`0600`), and `episodic.db` (`0600`) live outside the synced vault; regex secret guards cover CLI writes and index redaction on a best-effort basis, while direct Obsidian/editor edits bypass CLI write checks until `agentvault verify` runs. See [docs/security-model.md](docs/security-model.md).
 
 ---
 
@@ -80,23 +80,26 @@ AgentVault solves both structurally (validated across 89+ real production sessio
 
 ```text
 .
-├── bin/agentvault                      # Full v2.5.1 CLI (Python 3 stdlib, ~3.5k LOC)
+├── bin/agentvault                      # Full v2.5.2 CLI (Python 3 stdlib)
 ├── config/
 │   ├── agents/                         # Portable templates for ~/.agents/{AGENTS.md,hooks.json,skills/agent-memory/SKILL.md}
 │   └── systemd/                        # Portable templates for systemd --user units
 ├── docs/
-│   ├── architecture.md                 # Full v2.5.1 architecture, 4 zones, FTS5 design, and wiki protocol
+│   ├── architecture.md                 # Full v2.5.2 architecture, 4 zones, FTS5 design, and wiki protocol
 │   ├── installation.md                 # Host setup, SSH LiveSync bootstrap, and Obsidian device onboarding
 │   ├── operations-and-maintenance.md   # Daily CLI workflows, backups, recovery, and conflict resolution
-│   └── security-model.md               # Secret isolation, E2EE, FTS5 redaction, and Data-Only boundary
+│   └── security-model.md               # Cooperative trust model, E2EE scope, containment, and secret guards
+├── tests/
+│   └── test_agentvault.py              # Portable deterministic unittest suite (temp dirs only, zero personal-env deps)
 └── scripts/
     ├── backup-vault.sh                 # Git snapshot + 14-day tar.gz + incremental episodic.db refresh
+    ├── benchmark_resources.py          # Deterministic resource & coverage benchmark (stdlib only, zero LLMs)
     ├── install-agent-integrations.sh   # Idempotent symlink wiring for Codex, AG/T3, OpenCode, and Claude
-    ├── session-start-hook.py           # Read-only SessionStart pointer hook (<30 ms)
+    ├── session-start-hook.py           # Read-only SessionStart pointer hook (<30 ms, worktree-aware)
     ├── setup-livesync-ssh.sh           # Interactive SSH TTY bootstrap for CouchDB creds, E2EE & Setup URI
     ├── export-setup-uri-ssh.sh         # Interactive SSH Setup URI exporter for new Obsidian devices
     ├── generate-setup-uri.mjs          # Official Setup URI generator using @vrtmrz/livesync-commonlib
-    └── verify-system.sh                # Reproducible verification suite (isolated sandbox)
+    └── verify-system.sh                # 3-tier verification suite (--unit | --integration | --host)
 ```
 
 ---
@@ -124,8 +127,15 @@ agentvault verify [project] [--drift|--all]      # Full actionable audit + wiki 
 agentvault hygiene-report [project]              # Read-only 0-token diagnostic (never auto-consolidates)
 agentvault index [--rebuild]                     # Refresh ~/.local/share/agentvault-index/episodic.db
 
-# Run the reproducible verification suite (isolated sandbox)
+# Run the portable deterministic test suite (temp dirs only, zero personal-env dependency)
+python3 -m unittest discover -s tests -v
+bash scripts/verify-system.sh --unit
+
+# Run full verification (portable unit + local LiveSync integration + personal host diagnostics)
 bash scripts/verify-system.sh
+
+# Run deterministic resource & coverage benchmark (stdlib only, zero LLM calls)
+python3 scripts/benchmark_resources.py
 ```
 
 ---

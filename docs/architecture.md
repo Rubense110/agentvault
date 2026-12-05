@@ -1,4 +1,4 @@
-# Multi-Agent Persistent Memory Architecture (AgentVault v2.5.1)
+# Multi-Agent Persistent Memory Architecture (AgentVault v2.5.2)
 
 ## 1. Empirical Evolution & Architectural Decisions (`ADR-001`..`ADR-005` + v2.5.1)
 
@@ -49,15 +49,15 @@
 ## 3. 3-Hop Selective Retrieval (Progressive Disclosure)
 
 1. **Hop 1 — `agentvault brief [project]` (`<= 8 KB` soft budget):**
-   - **Live Git Truth:** checked-out branch, 40-char SHAs, `merged_into_develop`/`merged_into_main`, key refs, up to `3` inline worktrees (`+N more`), and `Log(-3)`.
+   - **Live Git Truth (worktree-aware; local refs, no fetch):** prioritizes the agent's active Git checkout/worktree when it belongs to the target project (falling back to the persisted `workspace:`), reporting branch, 40-char SHAs, `merged_into_develop`/`merged_into_main` (**commit ancestry** via `git merge-base --is-ancestor` against local tracking refs — squash-merges and cherry-picks report `no`), key refs, up to `3` inline worktrees (`+N more`), and `Log(-3)`.
    - **`INVARIANTS.md` + `NOW.md`:** enduring constraints and active focus.
    - **Auto-derived active ADRs:** hides ADRs superseded via `supersedes:`; under tight `--max-bytes` overrides, preserves the first 2 foundational ADRs + any `pin: true` ADR + newest ADRs.
    - **Reference map:** matching `wiki/` guides (`systems/` for project or `global`, `concepts/` for project), latest `3` project `playbooks/`, latest `3` `EXP-NNN` headings, and the latest `handoff`.
    - **Graceful trim order if `> --max-bytes`:** (1) drop `Log(-3)` → (2) drop handoff snippet → (2.5) trim playbooks to `2` → (3) trim middle active ADRs while pinning foundational + newest.
-2. **Hop 2 — Zero-Token Search (`recall` first, `query` for exact regex/zone scans):**
-   - **`agentvault recall "<terms>" [--project <slug>] [--source all|vault|sessions|git]`:** BM25-ranked SQLite FTS5 search with safe tokenization (`AND` with `OR` fallback), automatic incremental refresh when `> 5 min` stale, and automatic coverage of sessions with no handoff.
-   - **`agentvault query "<pattern>" [--project <slug>] [--zone experiments|decisions|wiki|...]`:** zone-prioritized `ripgrep` search tagging ADR matches with `[ACTIVE]` or `[SUPERSEDED by ADR-XXX]`.
-3. **Hop 3 — `agentvault show <ADR-NNN|EXP-NNN|wiki/<slug>[#sec]|handoff/<id>> [--project <slug>]`:** targeted read wrapped in Data-Only untrusted delimiters.
+2. **Hop 2 — Local Deterministic Search (`recall` first, `query` for exact regex/zone scans):**
+   - **`agentvault recall "<terms>" [--project <slug>] [--strict-project] [--source all|vault|sessions|git]`:** BM25-ranked SQLite FTS5 search with safe tokenization (`AND` with `OR` fallback), automatic incremental refresh when `> 5 min` stale (with explicit stale-index fallback warning if refresh fails), and explicit error statuses (`ok`, `index_missing`, `refresh_failed`, `db_locked`, `db_corrupt`, `db_error`, `query_error`). Under `--project <slug>`, project-owned docs rank first while including relevant `global` / explicitly `projects:`-shared vault notes unless `--strict-project` is passed; ambiguous sessions are conservatively tagged `unassigned`.
+   - **`agentvault query "<pattern>" [--project <slug>] [--zone experiments|decisions|wiki|...]`:** zone-prioritized `ripgrep` (`--no-follow`) search tagging ADR matches with `[ACTIVE]` or `[SUPERSEDED by ADR-XXX]`.
+3. **Hop 3 — `agentvault show <id> [--project <slug>]`:** selective read of `ADR-NNN`, `EXP-NNN`, `wiki/<slug>[#sec]`, `handoff/<id>`, FTS5 vault refs (`projects/...`, `global/...`), or episodic chunks (`codex:<id>[#cN]`, `antigravity:<id>[#cN]`, `git:<proj>@<sha>`, `doc:<id>`), strictly path-contained and wrapped in untrusted-data delimiters. Missing `#section` fragments fail loudly instead of dumping entire files.
 
 ---
 

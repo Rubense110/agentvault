@@ -1,4 +1,4 @@
-# Operations, Maintenance, Backups & Recovery (AgentVault v2.5.1)
+# Operations, Maintenance, Backups & Recovery (AgentVault v2.5.2)
 
 ## 1. Daily Workflow (Agents & Operator)
 
@@ -8,20 +8,22 @@
   agentvault brief [slug]                # backward-compatible alias: agentvault context [slug]
   agentvault brief [slug] --all-decisions
   ```
-- **Hop 2 — Zero-Token FTS5 Recall (preferred) or Zone-Scoped `ripgrep`:**
+- **Hop 2 — Local FTS5 Recall (preferred) or Zone-Scoped `ripgrep`:**
   ```bash
   agentvault recall "free-text query" --project my-project
+  agentvault recall "free-text query" --project my-project --strict-project
   agentvault recall "migration" --source vault --limit 5
   agentvault query "EXP-012" --project my-project --zone experiments
   agentvault query "ADR-005" --project knowledge --zone decisions
   ```
-- **Hop 3 — Targeted Read (wrapped in Data-Only delimiters):**
+- **Hop 3 — Selective Read (real `#section` extraction + episodic expansion, wrapped in untrusted-data delimiters):**
   ```bash
   agentvault show ADR-005 --project knowledge
   agentvault show EXP-003 --project knowledge
   agentvault show wiki/systems/self-hosted-livesync-cli
   agentvault show wiki/playbooks/2026-12-01-my-project-release-audit#results
   agentvault show handoff/a1b2c3 --project my-project
+  agentvault show codex:a1b2c3d4#c2 --project my-project
   ```
 
 ### Operational Writes
