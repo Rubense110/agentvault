@@ -136,3 +136,9 @@ bash scripts/verify-system.sh
 - [Installation, SSH LiveSync Bootstrap & Obsidian Setup](docs/installation.md)
 - [Operations, Maintenance, Backups & Conflict Resolution](docs/operations-and-maintenance.md)
 - [Security Model, E2EE & Prompt-Injection Defense](docs/security-model.md)
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
