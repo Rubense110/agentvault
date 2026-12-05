@@ -1,12 +1,41 @@
 #!/usr/bin/env bash
-# Reproducible verification suite for AgentVault v2 + Self-hosted LiveSync CLI + Backups + Multi-Agent Wiring.
-# Uses isolated temporary directories for mutating/destructive tests; never touches real CouchDB credentials
-# or external repositories.
+# Reproducible verification suite for AgentVault v2.5.2.
+# Conceptually separated into three selectable tiers:
+#   --unit         Deterministic software tests (portable, temp-only, zero personal-env dependency)
+#   --integration  Local LiveSync CLI + PouchDB + sandbox CLI/backup integration tests
+#   --host         Personal installation & systemd/symlink diagnostics
+# Running with no flags executes all three tiers in order.
 set -euo pipefail
 
 REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 PASS=0
 FAIL=0
+RUN_UNIT=0
+RUN_INTEGRATION=0
+RUN_HOST=0
+
+if [ "$#" -eq 0 ]; then
+    RUN_UNIT=1
+    RUN_INTEGRATION=1
+    RUN_HOST=1
+else
+    for arg in "$@"; do
+        case "$arg" in
+            --unit) RUN_UNIT=1 ;;
+            --integration) RUN_INTEGRATION=1 ;;
+            --host) RUN_HOST=1 ;;
+            --all) RUN_UNIT=1; RUN_INTEGRATION=1; RUN_HOST=1 ;;
+            -h|--help)
+                echo "Usage: bash scripts/verify-system.sh [--unit] [--integration] [--host] [--all]"
+                exit 0
+                ;;
+            *)
+                echo "Unknown option: $arg" >&2
+                exit 2
+                ;;
+        esac
+    done
+fi
 
 ok()   { echo "[PASS] $1"; PASS=$((PASS + 1)); }
 fail() { echo "[FAIL] $1" >&2; FAIL=$((FAIL + 1)); }
@@ -14,7 +43,18 @@ fail() { echo "[FAIL] $1" >&2; FAIL=$((FAIL + 1)); }
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/agentvault-verify.XXXXXX")"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
-echo "=== 1. LiveSync CLI binary & local PouchDB round-trip ==="
+if [ "$RUN_UNIT" -eq 1 ]; then
+    echo "=== Tier 1: Deterministic Portable Software Tests (tests/test_agentvault.py) ==="
+    if python3 -m unittest discover -s "$REPO_DIR/tests" -v; then
+        ok "Portable unittest suite passed (FIX-01..FIX-09, zero personal-env dependencies)"
+    else
+        fail "Portable unittest suite failed"
+    fi
+    echo ""
+fi
+
+if [ "$RUN_INTEGRATION" -eq 1 ]; then
+echo "=== Tier 2A: LiveSync CLI binary & local PouchDB round-trip ==="
 if "$HOME/.local/bin/livesync-cli" --help >/dev/null 2>&1; then
     ok "livesync-cli binary runs under Node $(node -v)"
 else
@@ -98,80 +138,67 @@ else
 fi
 
 echo ""
-echo "=== 2. AgentVault v2 CLI: brief, query, show, verify, aliases, init-project & concurrency ==="
+echo "=== Tier 2B: AgentVault CLI Integration (sandbox + backup recovery) ==="
 
-# 2a. brief knowledge (live vault)
-BR_K="$("$HOME/.local/bin/agentvault" brief knowledge)"
-BR_K_BYTES="$(printf '%s' "$BR_K" | wc -c)"
-if [ "$BR_K_BYTES" -lt 8000 ] \
-   && [[ "$BR_K" == *"BEGIN UNTRUSTED VAULT DATA"* ]] \
-   && [[ "$BR_K" == *"Live Git Truth"* ]] \
-   && [[ "$BR_K" == *"merged_into_"* ]] \
-   && [[ "$BR_K" == *"agentvault recall"* ]] \
-   && [[ "$BR_K" != *"[truncated to --max-bytes"* ]]; then
-    ok "agentvault brief knowledge (${BR_K_BYTES} B < 8000 B, Live Git + merged_into_*, recall hint, 0 truncation)"
-else
-    fail "agentvault brief knowledge failed checks (${BR_K_BYTES} B)"
-fi
-
-# 2b. query zone & wiki checks (live vault)
-Q_WIKI="$("$HOME/.local/bin/agentvault" query "Karpathy" --zone wiki)"
-if [[ "$Q_WIKI" == *"llm-wiki-pattern.md"* ]]; then
-    ok "agentvault query (--zone wiki) selectively located wiki note"
-else
-    fail "agentvault query (--zone wiki) failed to find expected wiki note"
-fi
-
-Q_EXP="$("$HOME/.local/bin/agentvault" query "EXP-002" --project knowledge --zone experiments)"
-Q_DEC="$("$HOME/.local/bin/agentvault" query "ADR-005" --project knowledge --zone decisions)"
-Q_ADR="$("$HOME/.local/bin/agentvault" query "ADR-005" --project knowledge --zone adrs)"
-if [[ "$Q_EXP" == *"EXPERIMENTS.md"* ]] && [[ "$Q_DEC" == *"ADR-005"* ]] && [[ "$Q_ADR" == *"ADR-005"* ]]; then
-    ok "agentvault query --zone experiments / decisions / adrs aliases work cleanly"
-else
-    fail "agentvault query --zone aliases failed"
-fi
-
-# 2c. show (ADR, EXP, wiki on live vault)
-SH_ADR="$("$HOME/.local/bin/agentvault" show ADR-004 --project knowledge)"
-SH_EXP="$("$HOME/.local/bin/agentvault" show EXP-002 --project knowledge)"
-SH_WIKI="$("$HOME/.local/bin/agentvault" show wiki/self-hosted-livesync-cli)"
-if [[ "$SH_ADR" == *"BEGIN UNTRUSTED VAULT DATA"* && "$SH_ADR" == *"[ACTIVE]"* && "$SH_EXP" == *"EXP-002"* && "$SH_WIKI" == *"LiveSync CLI"* ]]; then
-    ok "agentvault show rendered ADR, EXP, and wiki with Data-Only delimiters"
-else
-    fail "agentvault show failed on one or more target types"
-fi
-
-# 2d. Backward-compatible aliases: context, search, lint
-CTX_OUT="$("$HOME/.local/bin/agentvault" context knowledge --handoffs 2)"
-SRCH_OUT="$("$HOME/.local/bin/agentvault" search "Karpathy" --zone wiki)"
-if [[ "$CTX_OUT" == *"AgentVault v2 Brief:"* ]] && [[ "$SRCH_OUT" == *"llm-wiki-pattern.md"* ]] && "$HOME/.local/bin/agentvault" lint >/dev/null; then
-    ok "Backward-compatible aliases (context, search, lint) work cleanly"
-else
-    fail "Backward-compatible aliases failed"
-fi
-
-# 2e. Live verify (0 secret leaks, 0 hop1+security findings, knowledge --strict passes, JSON contract)
-VER_JSON="$("$HOME/.local/bin/agentvault" verify --json)"
-if printf '%s' "$VER_JSON" | jq -e '(.counts_by_severity.error // 0) == 0 and .hop1_and_security_findings == 0 and (.counts_by_code.BRANCH_MISMATCH_PATH // 0) == 0 and has("vault") and has("scanned_files") and has("projects") and has("total_findings") and has("counts_by_code") and has("counts_by_scope") and has("counts_by_severity") and has("findings")' >/dev/null \
-   && "$HOME/.local/bin/agentvault" verify knowledge --strict >/dev/null; then
-    ok "Live vault passes agentvault verify (0 errors, 0 hop1+security defects, 0 BRANCH_MISMATCH_PATH, knowledge --strict clean)"
-else
-    fail "Live vault failed agentvault verify checks"
-fi
-
-# 2f. Manual 0-token hygiene-report
-HYG_OUT="$("$HOME/.local/bin/agentvault" hygiene-report knowledge)"
-if [[ "$HYG_OUT" == *"INVARIANTS.md"* && "$HYG_OUT" == *"NOW.md"* && "$HYG_OUT" == *"EXPERIMENTS.md"* && "$HYG_OUT" == *"Manual-only 0-token diagnostic. Run consolidation ONLY when explicitly authorized by the user."* ]]; then
-    ok "agentvault hygiene-report emitted read-only 0-token diagnostic with manual-only footer"
-else
-    fail "agentvault hygiene-report output missing expected sections"
-fi
-
-# Isolated sandbox vault for mutating, feature-parity, and negative tests
+# Isolated sandbox vault for mutating, feature-parity, and negative tests (synthetic base; no ~/agentvault copy)
 SB_VAULT="$TMP_ROOT/sb-vault"
 SB_LOCKS="$TMP_ROOT/sb-locks"
 SB_BACKUP="$TMP_ROOT/sb-backup"
-cp -a "$HOME/agentvault" "$SB_VAULT"
+mkdir -p "$SB_VAULT/_meta" "$SB_VAULT/global" "$SB_VAULT/projects/knowledge/decisions" "$SB_VAULT/wiki/concepts" "$SB_VAULT/wiki/systems" "$SB_VAULT/wiki/playbooks" "$SB_VAULT/handoffs"
+cat > "$SB_VAULT/_meta/INDEX.md" <<'EOF'
+---
+type: index
+status: active
+---
+# Master Index
+
+| Project | Workspace | Status | Entry |
+| :--- | :--- | :--- | :--- |
+| `knowledge` | `/tmp/placeholder` | active | [[projects/knowledge/NOW]] / [[projects/knowledge/INVARIANTS]] |
+
+## Knowledge Base
+- [[wiki/INDEX]]
+EOF
+cat > "$SB_VAULT/projects/knowledge/INVARIANTS.md" <<'EOF'
+---
+type: invariants
+project: knowledge
+status: active
+updated_at: 2026-12-05
+---
+# Enduring Invariants: `knowledge`
+- Sandbox invariant.
+EOF
+cat > "$SB_VAULT/projects/knowledge/NOW.md" <<'EOF'
+---
+type: now
+project: knowledge
+status: active
+updated_at: 2026-12-05
+---
+# Current Focus (Disposable)
+- Sandbox current focus.
+EOF
+cat > "$SB_VAULT/wiki/concepts/llm-wiki-pattern.md" <<'EOF'
+---
+type: wiki
+topic: concepts
+project: knowledge
+status: active
+updated_at: 2026-12-05
+summary: "Karpathy LLM Wiki pattern"
+---
+# LLM Wiki Pattern
+Compounding Markdown wiki pattern.
+EOF
+cat > "$SB_VAULT/wiki/INDEX.md" <<'EOF'
+---
+type: index
+status: active
+---
+# Wiki Index
+- [[wiki/concepts/llm-wiki-pattern]]
+EOF
 
 # 2g. init-project v2 layout test with bare origin remote
 SB_ORIGIN="$TMP_ROOT/sb-origin.git"
@@ -446,8 +473,8 @@ if printf '%s' "$V25_JSON" | jq -e '
    && [[ "$V25_BR" == *"wiki/playbooks/2026-12-04-demo-v2-case-study"* ]] \
    && [[ "$V25_BR" != *"2026-12-01-demo-v2-pb1"* ]] \
    && [[ "$V25_BR_TIGHT" == *"ADR-001"* && "$V25_BR_TIGHT" == *"ADR-010"* && "$V25_BR_TIGHT" == *"Budget cap: omitted"* ]] \
-   && [[ "$V25_SH_PB" == *"Closed Case Study"* ]]; then
-    ok "v2.5.1 verify/brief/show checks passed (8KB soft brief + info downgrade, 0 BRANCH_MISMATCH_PATH on origin/main, worktree cap, ADR pinning, playbook 3/4 cap, global systems, WIKI_BUDGET_ADVISORY, clean --hop1-only, #fragment show)"
+   && [[ "$V25_SH_PB" == *"Closed Case Study"* && "$V25_SH_PB" == *"tail_sentinel_beyond_24k_cutoff"* && "$V25_SH_PB" != *"alpha filler sentence."* ]]; then
+    ok "v2.5.2 verify/brief/show checks passed (8KB soft brief + info downgrade, 0 BRANCH_MISMATCH_PATH on origin/main, worktree cap, ADR pinning, playbook 3/4 cap, global systems, WIKI_BUDGET_ADVISORY, clean --hop1-only, real selective #fragment show)"
 else
     fail "v2.5.1 verify/brief/show checks failed"
 fi
@@ -568,9 +595,74 @@ if grep -q "Current Focus" "$SB_VAULT/projects/knowledge/NOW.md" && ls "$SB_BACK
 else
     fail "Backup/recovery test failed"
 fi
+fi # end RUN_INTEGRATION
 
+if [ "$RUN_HOST" -eq 1 ]; then
 echo ""
-echo "=== 4. Multi-Agent Integrations, Hook & Systemd User Units ==="
+echo "=== Tier 3: Personal Host Installation, Live Vault & Systemd Diagnostics ==="
+
+# Live vault smoke checks
+BR_K="$("$HOME/.local/bin/agentvault" brief knowledge)"
+BR_K_BYTES="$(printf '%s' "$BR_K" | wc -c)"
+if [ "$BR_K_BYTES" -lt 8000 ] \
+   && [[ "$BR_K" == *"BEGIN UNTRUSTED VAULT DATA"* ]] \
+   && [[ "$BR_K" == *"Live Git Truth"* ]] \
+   && [[ "$BR_K" == *"merged_into_"* ]] \
+   && [[ "$BR_K" == *"agentvault recall"* ]] \
+   && [[ "$BR_K" != *"[truncated to --max-bytes"* ]]; then
+    ok "Live vault: agentvault brief knowledge (${BR_K_BYTES} B < 8000 B, Live Git + merged_into_*, recall hint, 0 truncation)"
+else
+    fail "Live vault: agentvault brief knowledge failed checks (${BR_K_BYTES} B)"
+fi
+
+Q_WIKI="$("$HOME/.local/bin/agentvault" query "Karpathy" --zone wiki)"
+if [[ "$Q_WIKI" == *"llm-wiki-pattern.md"* ]]; then
+    ok "Live vault: agentvault query (--zone wiki) selectively located wiki note"
+else
+    fail "Live vault: agentvault query (--zone wiki) failed to find expected wiki note"
+fi
+
+Q_EXP="$("$HOME/.local/bin/agentvault" query "EXP-002" --project knowledge --zone experiments)"
+Q_DEC="$("$HOME/.local/bin/agentvault" query "ADR-005" --project knowledge --zone decisions)"
+Q_ADR="$("$HOME/.local/bin/agentvault" query "ADR-005" --project knowledge --zone adrs)"
+if [[ "$Q_EXP" == *"EXPERIMENTS.md"* ]] && [[ "$Q_DEC" == *"ADR-005"* ]] && [[ "$Q_ADR" == *"ADR-005"* ]]; then
+    ok "Live vault: agentvault query --zone experiments / decisions / adrs aliases work cleanly"
+else
+    fail "Live vault: agentvault query --zone aliases failed"
+fi
+
+SH_ADR="$("$HOME/.local/bin/agentvault" show ADR-004 --project knowledge)"
+SH_EXP="$("$HOME/.local/bin/agentvault" show EXP-002 --project knowledge)"
+SH_WIKI="$("$HOME/.local/bin/agentvault" show wiki/self-hosted-livesync-cli)"
+if [[ "$SH_ADR" == *"BEGIN UNTRUSTED VAULT DATA"* && "$SH_ADR" == *"[ACTIVE]"* && "$SH_EXP" == *"EXP-002"* && "$SH_WIKI" == *"LiveSync CLI"* ]]; then
+    ok "Live vault: agentvault show rendered ADR, EXP, and wiki with Data-Only delimiters"
+else
+    fail "Live vault: agentvault show failed on one or more target types"
+fi
+
+CTX_OUT="$("$HOME/.local/bin/agentvault" context knowledge --handoffs 2)"
+SRCH_OUT="$("$HOME/.local/bin/agentvault" search "Karpathy" --zone wiki)"
+if [[ "$CTX_OUT" == *"AgentVault v2 Brief:"* ]] && [[ "$SRCH_OUT" == *"llm-wiki-pattern.md"* ]] && "$HOME/.local/bin/agentvault" lint >/dev/null; then
+    ok "Live vault: backward-compatible aliases (context, search, lint) work cleanly"
+else
+    fail "Live vault: backward-compatible aliases failed"
+fi
+
+VER_JSON="$("$HOME/.local/bin/agentvault" verify --json)"
+if printf '%s' "$VER_JSON" | jq -e '.untrusted_data == true and (.counts_by_severity.error // 0) == 0 and .hop1_and_security_findings == 0 and (.counts_by_code.BRANCH_MISMATCH_PATH // 0) == 0 and has("vault") and has("scanned_files") and has("projects") and has("total_findings") and has("counts_by_code") and has("counts_by_scope") and has("counts_by_severity") and has("findings")' >/dev/null \
+   && "$HOME/.local/bin/agentvault" verify knowledge --strict >/dev/null; then
+    ok "Live vault: agentvault verify passed (0 errors, 0 hop1+security defects, untrusted_data=true, knowledge --strict clean)"
+else
+    fail "Live vault: agentvault verify checks failed"
+fi
+
+HYG_OUT="$("$HOME/.local/bin/agentvault" hygiene-report knowledge)"
+if [[ "$HYG_OUT" == *"INVARIANTS.md"* && "$HYG_OUT" == *"NOW.md"* && "$HYG_OUT" == *"EXPERIMENTS.md"* && "$HYG_OUT" == *"Manual-only 0-token diagnostic. Run consolidation ONLY when explicitly authorized by the user."* ]]; then
+    ok "Live vault: agentvault hygiene-report emitted read-only 0-token diagnostic with manual-only footer"
+else
+    fail "Live vault: agentvault hygiene-report output missing expected sections"
+fi
+
 for link in \
     "$HOME/.local/bin/agentvault" \
     "$HOME/.codex/AGENTS.md" \
@@ -608,6 +700,7 @@ if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" = "yes" ]; th
 else
     fail "User lingering is not enabled"
 fi
+fi # end RUN_HOST
 
 echo ""
 echo "================================================================"
