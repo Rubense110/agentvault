@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Idempotently wires canonical ~/.agents/{AGENTS.md,skills/agent-memory}
+# Idempotently wires canonical ~/.agents/{AGENTS.md,hooks.json,skills/*}
 # into Codex, Google Antigravity (~/.gemini/config & T3 Code GEMINI_HOME),
 # OpenCode, and Claude Code, and installs ~/.local/bin/agentvault.
 set -euo pipefail
 
 REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 CANONICAL_AGENTS="$HOME/.agents/AGENTS.md"
-CANONICAL_SKILL="$HOME/.agents/skills/agent-memory"
+CANONICAL_SKILLS_DIR="$HOME/.agents/skills"
 CANONICAL_HOOKS="$HOME/.agents/hooks.json"
 
 link_safe() {
@@ -24,18 +24,29 @@ link_safe() {
     echo "[OK]   $dst -> $src"
 }
 
+link_skills() {
+    local dst_dir="$1"
+    [ -d "$CANONICAL_SKILLS_DIR" ] || return 0
+    local skill_dir skill_name
+    for skill_dir in "$CANONICAL_SKILLS_DIR"/*; do
+        [ -d "$skill_dir" ] || continue
+        skill_name="$(basename -- "$skill_dir")"
+        link_safe "$skill_dir" "$dst_dir/$skill_name"
+    done
+}
+
 # 1. CLI wrappers in ~/.local/bin
 chmod +x "$REPO_DIR/bin/agentvault" "$REPO_DIR/scripts/"*.sh "$REPO_DIR/scripts/session-start-hook.py" 2>/dev/null || true
 link_safe "$REPO_DIR/bin/agentvault" "$HOME/.local/bin/agentvault"
 
 # 2. Codex CLI
 link_safe "$CANONICAL_AGENTS" "$HOME/.codex/AGENTS.md"
-link_safe "$CANONICAL_SKILL" "$HOME/.codex/skills/agent-memory"
+link_skills "$HOME/.codex/skills"
 
 # 3. Google Antigravity (standard ~/.gemini/config)
 link_safe "$CANONICAL_AGENTS" "$HOME/.gemini/config/AGENTS.md"
 link_safe "$CANONICAL_AGENTS" "$HOME/.gemini/config/GEMINI.md"
-link_safe "$CANONICAL_SKILL" "$HOME/.gemini/config/skills/agent-memory"
+link_skills "$HOME/.gemini/config/skills"
 link_safe "$CANONICAL_HOOKS" "$HOME/.gemini/config/hooks.json"
 
 # 4. Google Antigravity inside T3 Code (all provider profile dirs under ~/.t3/userdata/providers/antigravity/*)
@@ -44,7 +55,7 @@ if [ -d "$HOME/.t3/userdata/providers/antigravity" ]; then
         if [ -d "$prof/config" ]; then
             link_safe "$CANONICAL_AGENTS" "$prof/config/AGENTS.md"
             link_safe "$CANONICAL_AGENTS" "$prof/config/GEMINI.md"
-            link_safe "$CANONICAL_SKILL" "$prof/config/skills/agent-memory"
+            link_skills "$prof/config/skills"
             link_safe "$CANONICAL_HOOKS" "$prof/config/hooks.json"
         fi
     done
@@ -52,10 +63,10 @@ fi
 
 # 5. OpenCode (future-ready)
 link_safe "$CANONICAL_AGENTS" "$HOME/.config/opencode/AGENTS.md"
-link_safe "$CANONICAL_SKILL" "$HOME/.config/opencode/skills/agent-memory"
+link_skills "$HOME/.config/opencode/skills"
 
 # 6. Claude Code (future-ready)
 link_safe "$CANONICAL_AGENTS" "$HOME/.claude/CLAUDE.md"
-link_safe "$CANONICAL_SKILL" "$HOME/.claude/skills/agent-memory"
+link_skills "$HOME/.claude/skills"
 
 echo "[DONE] Multi-agent integrations wired cleanly."
