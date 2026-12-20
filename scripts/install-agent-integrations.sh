@@ -35,6 +35,13 @@ link_skills() {
     done
 }
 
+# Preserve local provider, path and model choices during upgrades.
+if [[ ! -e "$CANONICAL_AGENTS" && ! -L "$CANONICAL_AGENTS" ]]; then
+    install -D -m 0644 "$REPO_DIR/config/agents/AGENTS.md" "$CANONICAL_AGENTS"
+elif ! grep -Fq 'AgentVault v2.6.0' "$CANONICAL_AGENTS"; then
+    echo "[WARN] Existing protocol preserved. Merge v2.6 changes from config/agents/AGENTS.md." >&2
+fi
+
 # 1. CLI wrappers in ~/.local/bin
 chmod +x "$REPO_DIR/bin/agentvault" "$REPO_DIR/scripts/"*.sh "$REPO_DIR/scripts/session-start-hook.py" 2>/dev/null || true
 link_safe "$REPO_DIR/bin/agentvault" "$HOME/.local/bin/agentvault"
