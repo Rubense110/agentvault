@@ -15,6 +15,15 @@ import time
 TARGET = re.compile(r"/decisions/(ADR-\d+)|EXPERIMENTS.md#(EXP-\d+)$|^handoffs/.*-([0-9a-f]{6})\.md$|^git:.*@([0-9a-f]+)$")
 
 
+def _same_session_source(old_key: str, new_key: str) -> bool:
+    if old_key == new_key:
+        return True
+    # Allow Codex session moves between sessions/ and archived_sessions/ (same filename)
+    if old_key.startswith("codex:") and new_key.startswith("codex:"):
+        return Path(old_key[len("codex:"):]).name == Path(new_key[len("codex:"):]).name
+    return False
+
+
 def evaluate(cli, database, baseline=None):
     os.environ["AGENTVAULT_INDEX_DB"] = str(database)
     api = runpy.run_path(str(cli))
@@ -30,11 +39,25 @@ def evaluate(cli, database, baseline=None):
     stats = dict(documents=0, wrong_identity=0, missing_body=0, blocked=0,
                  targets=0, top1=0, top5=0, duplicates=0)
     expected = set()
+    legacy_episodic_rows = []
     if baseline:
         with contextlib.closing(sqlite3.connect(baseline.resolve().as_uri() + "?mode=ro", uri=True)) as old:
             expected = {(project, ref) for project, ref in old.execute("SELECT project,ref FROM docs")
                         if TARGET.search(ref)}
-        stats.update(baseline_targets=len(expected), baseline_top1=0, baseline_top5=0)
+            legacy_episodic_rows = old.execute(
+                """SELECT ref, source_key, project, body FROM docs
+                   WHERE source_type IN ('codex_session', 'antigravity_session')"""
+            ).fetchall()
+        stats.update(
+            baseline_targets=len(expected),
+            baseline_top1=0,
+            baseline_top5=0,
+            legacy_episodic_checked=0,
+            legacy_same=0,
+            legacy_changed=0,
+            legacy_rejected=0,
+            legacy_wrong_session=0,
+        )
     timings = []
     stats["duplicates"] = conn.execute(
         "SELECT count(*)-count(DISTINCT ref) FROM docs").fetchone()[0]
@@ -65,6 +88,26 @@ def evaluate(cli, database, baseline=None):
         stats["targets"] += 1
         stats["top1"] += ref in refs[:1]
         stats["top5"] += ref in refs[:5]
+    if legacy_episodic_rows:
+        for scoped in (True, False):
+            for ref, old_key, old_project, old_body in legacy_episodic_rows:
+                stats["legacy_episodic_checked"] += 1
+                show_args = ["show", ref, "--project", old_project] if scoped else ["show", ref]
+                rc, output = call(*show_args)
+                if rc:
+                    stats["legacy_rejected"] += 1
+                    continue
+                m_doc = re.search(r"\| doc:(\d+) \|", output)
+                if not m_doc:
+                    stats["legacy_wrong_session"] += 1
+                    continue
+                row = conn.execute("SELECT source_key, body FROM docs WHERE id=?", (int(m_doc.group(1)),)).fetchone()
+                if not row or not _same_session_source(old_key, row[0]):
+                    stats["legacy_wrong_session"] += 1
+                elif row[1] == old_body:
+                    stats["legacy_same"] += 1
+                else:
+                    stats["legacy_changed"] += 1
     conn.close()
     if timings:
         stats["median_ms"] = round(statistics.median(timings), 2)
@@ -82,6 +125,8 @@ if __name__ == "__main__":
     result = evaluate(args.cli, args.database, args.baseline)
     print(json.dumps(result, indent=2))
     if args.check and (not result["targets"] or result["targets"] != result["top5"]
-                       or (args.baseline and (not result["baseline_targets"] or result["baseline_top5"] != result["baseline_targets"]))
+                       or (args.baseline and (not result["baseline_targets"]
+                                              or result["baseline_top5"] != result["baseline_targets"]
+                                              or result.get("legacy_wrong_session", 0)))
                        or any(result[k] for k in ("duplicates", "wrong_identity", "missing_body", "blocked"))):
         raise SystemExit(1)

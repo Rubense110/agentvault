@@ -258,3 +258,200 @@ class OperationalTests(AgentVaultBaseTest):
         r = self.run_cli(["index","--stats","--json"])
         self.assertNotEqual(r.returncode,0)
         self.assertFalse(self.idx_db.exists())
+
+    def test_archive_move_codex_session_incremental(self):
+        uid = "abcdef01-0000-4000-8000-000000000007"
+        p = self.codex_dir / "sessions" / f"rollout-{uid}.jsonl"
+        p.write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": uid, "cwd": str(self.repo_alpha)}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "ARCHIVEMOVE_OK"}})
+        )
+        self.assertEqual(self.run_cli(["index", "--quiet"]).returncode, 0)
+        (self.codex_dir / "archived_sessions").mkdir(exist_ok=True)
+        p.rename(self.codex_dir / "archived_sessions" / p.name)
+        r1 = self.run_cli(["index", "--quiet"])
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = self.run_cli(["index", "--quiet"])
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        res = json.loads(self.run_cli(["recall", "ARCHIVEMOVE_OK", "--json", "--no-refresh"]).stdout)["results"]
+        self.assertEqual(len(res), 1)
+        self.assertIn(uid, res[0]["ref"])
+
+    def test_duplicate_uuid_different_content_rejected(self):
+        uid = "abcdef01-0000-4000-8000-000000000008"
+        p1 = self.codex_dir / "sessions" / f"rollout-{uid}.jsonl"
+        p1.write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": uid, "cwd": str(self.repo_alpha)}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "FIRST_CONTENT"}})
+        )
+        self.assertEqual(self.run_cli(["index", "--quiet"]).returncode, 0)
+        before = self.idx_db.read_bytes()
+        (self.codex_dir / "archived_sessions").mkdir(exist_ok=True)
+        p2 = self.codex_dir / "archived_sessions" / f"rollout-{uid}.jsonl"
+        p2.write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": uid, "cwd": str(self.repo_alpha)}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "DIFFERENT_CONTENT"}})
+        )
+        r_dup = self.run_cli(["index", "--quiet"])
+        self.assertNotEqual(r_dup.returncode, 0)
+        self.assertIn("Duplicate session identifier", r_dup.stderr)
+        p2.unlink()
+        self.assertEqual(self.run_cli(["index", "--quiet"]).returncode, 0)
+        # Ensure original content remained intact
+        self.assertIn("FIRST_CONTENT", self.run_cli(["recall", "FIRST_CONTENT", "--no-refresh"]).stdout)
+        self.assertNotIn("DIFFERENT_CONTENT", self.run_cli(["recall", "DIFFERENT_CONTENT", "--no-refresh"]).stdout)
+        self.assertTrue(len(before) > 0)
+
+    def test_temporary_missing_source_root_preserved_on_incremental(self):
+        uid = "abcdef01-0000-4000-8000-000000000009"
+        p = self.codex_dir / "sessions" / f"rollout-{uid}.jsonl"
+        p.write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": uid, "cwd": str(self.repo_alpha)}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "MISSINGROOT_CODEX"}})
+        )
+        self.assertEqual(self.run_cli(["index", "--quiet"]).returncode, 0)
+        # Temporarily move CODEX_DIR away
+        parked = self.root / "parked_codex"
+        self.codex_dir.rename(parked)
+        try:
+            r_inc = self.run_cli(["index", "--quiet"])
+            self.assertEqual(r_inc.returncode, 0, r_inc.stderr)
+            self.assertIn("MISSINGROOT_CODEX", self.run_cli(["recall", "MISSINGROOT_CODEX", "--no-refresh"]).stdout)
+            # Explicit --rebuild reflects currently mounted roots
+            r_reb = self.run_cli(["index", "--rebuild", "--quiet"])
+            self.assertEqual(r_reb.returncode, 0, r_reb.stderr)
+            self.assertNotIn("MISSINGROOT_CODEX", self.run_cli(["recall", "MISSINGROOT_CODEX", "--no-refresh"]).stdout)
+        finally:
+            parked.rename(self.codex_dir)
+        # Restoring CODEX_DIR recovers everything incrementally
+        self.assertEqual(self.run_cli(["index", "--quiet"]).returncode, 0)
+        self.assertIn("MISSINGROOT_CODEX", self.run_cli(["recall", "MISSINGROOT_CODEX", "--no-refresh"]).stdout)
+
+    def test_legacy_bare_ambiguous_and_unique_refs(self):
+        # Simulate v2.5.2 DB with:
+        # 1) ambiguous bare ref `codex:deadbeef` shared by parent and child fork (child gets new UUID in v2.6)
+        # 2) unique bare ref `codex:cafebabe` matching uniquely in v2.6
+        parent_uid = "deadbeef-0000-4000-8000-000000000001"
+        child_uid = "11223344-0000-4000-8000-000000000002"
+        uniq_uid = "cafebabe-0000-4000-8000-000000000003"
+        p_parent = self.codex_dir / "sessions" / f"rollout-{parent_uid}.jsonl"
+        p_child = self.codex_dir / "sessions" / f"rollout-{child_uid}.jsonl"
+        p_uniq = self.codex_dir / "sessions" / f"rollout-{uniq_uid}.jsonl"
+        p_parent.write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": parent_uid, "cwd": str(self.repo_alpha)}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "PARENT_ONLY_TEXT"}})
+        )
+        p_child.write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": child_uid, "session_id": parent_uid, "cwd": str(self.repo_alpha)}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "CHILD_ONLY_TEXT"}})
+        )
+        p_uniq.write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": uniq_uid, "cwd": str(self.repo_alpha)}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "UNIQUE_BARE_TEXT"}})
+        )
+        self.assertEqual(self.run_cli(["index", "--quiet"]).returncode, 0)
+        # Rewrite index DB to mimic v2.5.2 schema=2 where parent & child shared bare `codex:deadbeef`
+        with sqlite3.connect(self.idx_db) as db:
+            db.execute("DROP INDEX idx_docs_ref")
+            db.execute("DROP TABLE legacy_chunks")
+            db.execute("UPDATE schema_meta SET value='2' WHERE key='schema_version'")
+            db.execute("UPDATE docs SET ref='codex:deadbeef' WHERE source_key LIKE ?", (f"%{parent_uid}.jsonl",))
+            db.execute("UPDATE docs SET ref='codex:deadbeef' WHERE source_key LIKE ?", (f"%{child_uid}.jsonl",))
+            db.execute("UPDATE docs SET ref='codex:cafebabe' WHERE source_key LIKE ?", (f"%{uniq_uid}.jsonl",))
+        # Migrate from v2 -> v3
+        r_mig = self.run_cli(["index", "--quiet"])
+        self.assertEqual(r_mig.returncode, 0, r_mig.stderr)
+        # Ambiguous bare ref MUST be rejected (rc=3), never silently open parent!
+        r_amb = self.run_cli(["show", "codex:deadbeef"])
+        self.assertEqual(r_amb.returncode, 3, r_amb.stdout + r_amb.stderr)
+        self.assertNotIn("PARENT_ONLY_TEXT", r_amb.stdout)
+        # Unique bare ref MUST open the exact matching session
+        r_ok = self.run_cli(["show", "codex:cafebabe"])
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertIn("UNIQUE_BARE_TEXT", r_ok.stdout)
+
+    def test_v261_isolation_dedup_if_match_and_archived_parity(self):
+        # 1. Repeated identical message across different projects in Codex is not deduplicated away
+        uid = "abcdef01-0000-4000-8000-000000000010"
+        p = self.codex_dir / "sessions" / f"rollout-{uid}.jsonl"
+        rows = [
+            {"type": "session_meta", "payload": {"id": uid, "cwd": str(self.repo_alpha)}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "message": "REPEATED_TOKEN"}},
+            {"type": "turn_context", "payload": {"cwd": str(self.repo_beta)}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "message": "REPEATED_TOKEN"}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "message": "BETA_SECOND"}},
+        ]
+        p.write_text("\n".join(json.dumps(r) for r in rows))
+        # 2. Antigravity project reassignment isolates earlier alpha messages from beta
+        ag = next(self.ag_dir.rglob("logs")) / "transcript.jsonl"
+        ag_rows = [
+            {"type": "SYSTEM_MESSAGE", "content": "[AgentVault] Project `alpha` active"},
+            {"type": "USER_INPUT", "content": "AG_ALPHA_ONLY"},
+            {"type": "SYSTEM_MESSAGE", "content": "[AgentVault] Project `beta` active"},
+            {"type": "USER_INPUT", "content": "AG_BETA_ONLY"},
+        ]
+        ag.write_text("\n".join(json.dumps(r) for r in ag_rows))
+        # 3. Wiki with long frontmatter (>2048 bytes) still enforces project: beta
+        long_page = self.vault / "wiki/systems/alpha-long-fm.md"
+        long_page.write_text("---\nproject: beta\nsummary: " + "x" * 2200 + "\n---\n# LONG_FM_BETA_ONLY\n")
+        # 4. Wiki with mixed-case status: Archived hidden consistently by query and recall
+        arch_page = self.vault / "wiki/systems/mixed-arch.md"
+        arch_page.write_text("---\nproject: alpha\nstatus: Archived\n---\n# MIXED_ARCHIVED_TOKEN\n")
+        # 5. Prefix project handoff (app-v2 must never leak to app)
+        (self.vault / "projects/app").mkdir(exist_ok=True)
+        (self.vault / "projects/app-v2").mkdir(exist_ok=True)
+        (self.vault / "handoffs/2026-12-01-1200-app-v2-codex-abcdef.md").write_text("APPV2_SECRET_HANDOFF\n")
+        # 6. Wiki page for live doc:<id> re-scope check
+        live_page = self.vault / "wiki/systems/alpha-rescope.md"
+        live_page.write_text("---\nproject: alpha\n---\n# RESCOPE_OLD_BODY\n")
+
+        self.assertEqual(self.run_cli(["index", "--quiet"]).returncode, 0)
+
+        # Check 1: Codex repeated message appears in both alpha and beta
+        rep = json.loads(self.run_cli(["recall", "REPEATED_TOKEN", "--json", "--no-refresh"]).stdout)["results"]
+        self.assertEqual({x["project"] for x in rep}, {"alpha", "beta"})
+
+        # Check 2: Antigravity reassignment isolation
+        self.assertEqual(json.loads(self.run_cli(["recall", "AG_ALPHA_ONLY", "--project", "beta", "--strict-project", "--json", "--no-refresh"]).stdout)["total"], 0)
+        self.assertEqual(json.loads(self.run_cli(["recall", "AG_ALPHA_ONLY", "--project", "alpha", "--strict-project", "--json", "--no-refresh"]).stdout)["total"], 1)
+        self.assertEqual(json.loads(self.run_cli(["recall", "AG_BETA_ONLY", "--project", "alpha", "--strict-project", "--json", "--no-refresh"]).stdout)["total"], 0)
+        self.assertEqual(json.loads(self.run_cli(["recall", "AG_BETA_ONLY", "--project", "beta", "--strict-project", "--json", "--no-refresh"]).stdout)["total"], 1)
+
+        # Check 3: Long frontmatter isolation in show and query
+        self.assertNotEqual(self.run_cli(["show", "wiki/systems/alpha-long-fm", "--project", "alpha"]).returncode, 0)
+        self.assertEqual(self.run_cli(["show", "wiki/systems/alpha-long-fm", "--project", "beta"]).returncode, 0)
+        self.assertNotIn("LONG_FM_BETA_ONLY", self.run_cli(["query", "LONG_FM_BETA_ONLY", "--project", "alpha"]).stdout)
+        self.assertIn("LONG_FM_BETA_ONLY", self.run_cli(["query", "LONG_FM_BETA_ONLY", "--project", "beta"]).stdout)
+
+        # Check 4: Case-insensitive status: Archived parity across query, recall, show
+        self.assertEqual(json.loads(self.run_cli(["recall", "MIXED_ARCHIVED_TOKEN", "--json", "--no-refresh"]).stdout)["total"], 0)
+        self.assertNotIn("MIXED_ARCHIVED_TOKEN", self.run_cli(["query", "MIXED_ARCHIVED_TOKEN", "--zone", "wiki"]).stdout)
+        self.assertIn("MIXED_ARCHIVED_TOKEN", self.run_cli(["query", "MIXED_ARCHIVED_TOKEN", "--zone", "wiki", "--include-archived"]).stdout)
+        self.assertIn("ARCHIVED", self.run_cli(["show", "wiki/systems/mixed-arch"]).stdout)
+
+        # Check 5: Prefix project handoff isolation
+        r_ho_app = self.run_cli(["show", "handoff/abcdef", "--project", "app"])
+        self.assertNotEqual(r_ho_app.returncode, 0)
+        self.assertNotIn("APPV2_SECRET_HANDOFF", r_ho_app.stdout)
+        r_ho_v2 = self.run_cli(["show", "handoff/abcdef", "--project", "app-v2"])
+        self.assertEqual(r_ho_v2.returncode, 0)
+        self.assertIn("APPV2_SECRET_HANDOFF", r_ho_v2.stdout)
+
+        # Check 6: doc:<id> checks live disk scope (never serves stale cached alpha body after moving to beta)
+        with sqlite3.connect(self.idx_db) as db:
+            docid = db.execute("SELECT id FROM docs WHERE ref LIKE '%alpha-rescope.md'").fetchone()[0]
+        live_page.write_text("---\nproject: beta\n---\n# RESCOPE_NEW_BODY\n")
+        r_doc_a = self.run_cli(["show", f"doc:{docid}", "--project", "alpha"])
+        self.assertNotEqual(r_doc_a.returncode, 0)
+        self.assertNotIn("RESCOPE_OLD_BODY", r_doc_a.stdout)
+        r_doc_b = self.run_cli(["show", f"doc:{docid}", "--project", "beta"])
+        self.assertEqual(r_doc_b.returncode, 0)
+        self.assertIn("RESCOPE_NEW_BODY", r_doc_b.stdout)
+
+        # Check 7: --if-match "" must fail with revision conflict (rc=4)
+        r_empty_match = self.run_cli(["now", "set", "--project", "alpha", "--agent", "test", "--if-match", ""], stdin_text="should fail")
+        self.assertEqual(r_empty_match.returncode, 4)
+
+        # Check 8: --exclude-session "#foo" must not hide vault documents
+        r_exc = json.loads(self.run_cli(["recall", "RESCOPE_OLD_BODY", "--exclude-session", "#foo", "--json", "--no-refresh"]).stdout)
+        self.assertGreaterEqual(r_exc["total"], 1)

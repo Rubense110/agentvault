@@ -38,7 +38,7 @@ link_skills() {
 # Preserve local provider, path and model choices during upgrades.
 if [[ ! -e "$CANONICAL_AGENTS" && ! -L "$CANONICAL_AGENTS" ]]; then
     install -D -m 0644 "$REPO_DIR/config/agents/AGENTS.md" "$CANONICAL_AGENTS"
-elif ! grep -Fq 'AgentVault v2.6.0' "$CANONICAL_AGENTS"; then
+elif ! grep -Eq 'AgentVault v2\.6(\.[0-9]+)?\b' "$CANONICAL_AGENTS"; then
     echo "[WARN] Existing protocol preserved. Merge v2.6 changes from config/agents/AGENTS.md." >&2
 fi
 
