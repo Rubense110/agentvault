@@ -52,6 +52,15 @@
     "playbooks": 5,
     "shared_expansions": 70
   },
+  "deployment": {
+    "backup_refresh": "ok",
+    "extractor": 4,
+    "hop1_and_security_findings": 0,
+    "new_warnings": 0,
+    "preexisting_warnings": 30,
+    "remote_replication": "not_checked",
+    "schema": 3
+  },
   "observed_utc": [
     "2026-12-06",
     "2026-12-20 (exclusive)"
@@ -393,6 +402,7 @@
     }
   },
   "tests": {
+    "host": 20,
     "integration": 18,
     "markers": 20,
     "markers_total": 20,

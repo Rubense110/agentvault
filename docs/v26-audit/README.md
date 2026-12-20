@@ -80,6 +80,10 @@ Review targeted recall cases and every missing control target before switching. 
 3. Fast-forward the installation, replace the validated database on the same filesystem and merge the protocol changes selectively. Check `agentvault --version`, `index --stats`, a scoped lookup, `verify knowledge --strict`, `verify --hop1-only --strict` and `bash scripts/verify-system.sh --host`. Confirm the backup uses the installed CLI. Check remote publication separately.
 4. To roll back, coordinate the same writers, restore the previous executable, hook, backup script and protocol, then atomically restore the compatible database or rebuild it with the previous CLI. Verify scoped recall with refresh disabled. Preserve all legitimate Markdown writes made since the switch. Reconcile source control with a forward correction.
 
+## Installation checks on 20 December 2026
+
+[VERIFIED] The installed v2.6.0 CLI opened schema 3 with extractor 4. All 20 host checks passed, including provider links, the session hook, aliases, the local sync service and the backup timer. Project verification passed in strict mode. The full Hop 1 and security check reported zero findings. The same 30 historical warnings remained across 18 files. Local backup and index refresh succeeded together. The saved focus card and a new ADR matched their originals byte for byte. The previous installation remains recoverable from a protected local snapshot.
+
 ## Existing document warnings
 
 Thirty warnings in 18 existing notes predate the release. Preserve immutable decisions. Resolve the six unreachable commit references against retained history and the four absent artifact paths against moves or removals. Replace temporary locations in follow-up decisions for nine temporary paths and six worktree paths. Review the two external dependencies for portable evidence and three oversized wiki pages for sectioning. Generate the private per-file inventory using `agentvault verify --json` and filter `findings` for severity `warning`. No automatic cleanup is part of the migration.
