@@ -84,6 +84,21 @@ Review targeted recall cases and every missing control target before switching. 
 
 [VERIFIED] The installed v2.6.0 CLI opened schema 3 with extractor 4. All 20 host checks passed, including provider links, the session hook, aliases, the local sync service and the backup timer. Project verification passed in strict mode. The full Hop 1 and security check reported zero findings. The same 30 historical warnings remained across 18 files. Local backup and index refresh succeeded together. The saved focus card and a new ADR matched their originals byte for byte. The previous installation remains recoverable from a protected local snapshot.
 
+## v2.6.1 corrective patch (20 December 2026)
+
+A post-release audit against the preserved v2.5.2 control database and targeted synthetic regressions exposed eight corrective defects plus one `--exclude-session` edge case. AgentVault v2.6.1 bumps `extractor_version` to `5` (keeping SQLite `schema_version = 3`) and resolves all of them before opening EXP-006:
+
+1. **Legacy episodic compatibility (`legacy_chunks` + `_show_episodic_ref`):** Preserve both chunked (`#cN`) and bare v2 session references, mark v2 base prefixes shared by multiple sources as ambiguous (`NULL`), and resolve `legacy_chunks` before prefix matching. On all 1,776 scoped and unscoped replays of the 888 v2.5.2 episodic rows, `legacy_wrong_session` dropped from `8` to `0`, silent `legacy_changed` dropped from `4` to `0`, and exact `legacy_same` recoveries increased from `1,232` to `1,288`.
+2. **Incremental session archive moves (`run_episodic_index`):** Discover sources first and prune stale keys before upserting new or moved sources, preventing `UNIQUE constraint failed: docs.ref` when Codex moves a session from `sessions/` to `archived_sessions/`.
+3. **Multi-project isolation:** Track per-message `workspace` changes on Antigravity `SYSTEM_MESSAGE` switches, match Codex `turn_context.cwd` worktrees via `_match_path_to_project`, parse full YAML frontmatter without a 2,048-byte cutoff, delegate `show doc:<id>` vault rows to live disk containment/scope checks, and resolve handoff filenames against all known vault project slugs with tail-boundary validation.
+4. **Transient missing directories:** On incremental `index` (not `--rebuild`), preserve existing source keys for temporarily unavailable roots (non-symlink missing dirs) and defer `scope_key` advancement until all roots are visible.
+5. **Cross-project Codex message deduplication:** Key Codex message deduplication by `(message_sig, scope)` while keeping same-turn `response_item`/`event_msg` echo suppression, preventing repeated messages across projects from being dropped.
+6. **Duplicate session UUIDs with different content:** Enforce uniqueness of canonical session base IDs across distinct `source_key`s inside the indexing transaction before commit.
+7. **Strict `--if-match` and `--exclude-session`:** Check `args.if_match is not None` so `--if-match ""` triggers revision conflict (exit 4); restrict `--exclude-session` to session sources and non-empty IDs.
+8. **Case-insensitive `status: archived` parity:** Normalize `status` with `.strip().lower()` across `query`, `recall`, `show`, and `index`, and apply archive filtering consistently across vault zones in `query`.
+
+The evaluator (`scripts/audit_v26/evaluate.py --baseline <old_db> --check`) now verifies legacy episodic round-trips and fails on any `legacy_wrong_session > 0`. Portable unit tests expanded from 38 to 43 (`tests/test_v26.py`), and `scripts/install-agent-integrations.sh` now accepts any `AgentVault v2.6.x` protocol header.
+
 ## Existing document warnings
 
 Thirty warnings in 18 existing notes predate the release. Preserve immutable decisions. Resolve the six unreachable commit references against retained history and the four absent artifact paths against moves or removals. Replace temporary locations in follow-up decisions for nine temporary paths and six worktree paths. Review the two external dependencies for portable evidence and three oversized wiki pages for sectioning. Generate the private per-file inventory using `agentvault verify --json` and filter `findings` for severity `warning`. No automatic cleanup is part of the migration.

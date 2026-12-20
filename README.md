@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# AgentVault (`v2.6.0`) — Persistent Multi-Agent Memory
+# AgentVault (`v2.6.1`) — Persistent Multi-Agent Memory
 
 [v2.6 release, audit results, reproduction and rollback](docs/v26-audit/README.md)
 
@@ -67,7 +67,7 @@ AgentVault solves both structurally (validated across 89+ real production sessio
 | :--- | :--- | :---: | :--- |
 | **Obsidian Vault** | `~/agentvault` | Yes (E2EE) | Shared Markdown memory (4 zones + governance). |
 | **Control Repo (this repo)** | `<repo-dir>` | **No** | `bin/agentvault` CLI, scripts, test suite, and `config/` templates. |
-| **`agentvault` CLI v2.6.0** | `~/.local/bin/agentvault` | **No** | Symlink to `bin/agentvault` (`brief`, `recall`, `query`, `show`, `now set`, `verify`, `hygiene-report`, `index`, `handoff`, `init-project`, `lock`, `backup`, `conflicts`). |
+| **`agentvault` CLI v2.6.1** | `~/.local/bin/agentvault` | **No** | Symlink to `bin/agentvault` (`brief`, `recall`, `query`, `show`, `now set`, `verify`, `hygiene-report`, `index`, `handoff`, `init-project`, `lock`, `backup`, `conflicts`). |
 | **SQLite FTS5 Episodic Index** | `~/.local/share/agentvault-index/episodic.db` (`0600`) | **No** | Zero-token local FTS5 index across vault, Codex/AG sessions, and Git, with pre-insert secret redaction. |
 | **LiveSync DB & Settings** | `~/.local/share/agentvault-livesync` (`0700`) | **No** | Decoupled PouchDB state and `settings.json` (`0600`) holding CouchDB credentials & E2EE passphrase. |
 | **Local Backups** | `~/.local/share/agentvault-backups` (`0700`) | **No** | Local Git snapshot repo + 14-day `.tar.gz` archives; each run incrementally refreshes `episodic.db`. |
@@ -82,12 +82,12 @@ AgentVault solves both structurally (validated across 89+ real production sessio
 
 ```text
 .
-├── bin/agentvault                      # Full v2.6.0 CLI (Python 3 stdlib)
+├── bin/agentvault                      # Full v2.6.1 CLI (Python 3 stdlib)
 ├── config/
 │   ├── agents/                         # Portable templates for ~/.agents/{AGENTS.md,hooks.json,skills/agent-memory/SKILL.md}
 │   └── systemd/                        # Portable templates for systemd --user units
 ├── docs/
-│   ├── architecture.md                 # Full v2.6.0 architecture, 4 zones, FTS5 design, and wiki protocol
+│   ├── architecture.md                 # Full v2.6.1 architecture, 4 zones, FTS5 design, and wiki protocol
 │   ├── installation.md                 # Host setup, SSH LiveSync bootstrap, and Obsidian device onboarding
 │   ├── operations-and-maintenance.md   # Daily CLI workflows, backups, recovery, and conflict resolution
 │   └── security-model.md               # Cooperative trust model, E2EE scope, containment, and secret guards
@@ -150,7 +150,7 @@ python3 scripts/benchmark_resources.py
 
 ## Documentation
 
-- [Architecture & Design Evolution (v1 → v2.6.0)](docs/architecture.md)
+- [Architecture & Design Evolution (v1 → v2.6.1)](docs/architecture.md)
 - [Installation, SSH LiveSync Bootstrap & Obsidian Setup](docs/installation.md)
 - [Operations, Maintenance, Backups & Conflict Resolution](docs/operations-and-maintenance.md)
 - [Security Model, E2EE & Prompt-Injection Defense](docs/security-model.md)

@@ -1,4 +1,4 @@
-# Installation, SSH LiveSync Bootstrap & Obsidian Onboarding (AgentVault v2.6.0)
+# Installation, SSH LiveSync Bootstrap & Obsidian Onboarding (AgentVault v2.6.1)
 
 For an existing installation, follow [the staged upgrade and rollback procedure](v26-audit/README.md#upgrade-and-rollback). The integration script initializes a missing protocol and preserves existing customizations. Merge v2.6 instructions selectively before activating provider links.
 
@@ -16,7 +16,7 @@ All components run under an unprivileged Linux user (no `sudo` required):
    - `~/.local/share/agentvault-index/episodic.db` (`chmod 600`) — zero-token SQLite FTS5 episodic index.
    - `~/.local/share/agentvault-backups` (`chmod 700`) — local Git history + 14-day `.tar.gz` archives.
    - `~/.local/state/agentvault/locks` (`chmod 700`) — external `flock` lockfiles.
-4. **`agentvault` CLI v2.6.0:** `~/.local/bin/agentvault` -> `<repo-dir>/bin/agentvault`.
+4. **`agentvault` CLI v2.6.1:** `~/.local/bin/agentvault` -> `<repo-dir>/bin/agentvault`.
 5. **Multi-agent integrations:** copy `config/agents/{AGENTS.md,hooks.json,skills/agent-memory/SKILL.md}` into `~/.agents/` (updating the hook script path in `hooks.json`), then run `scripts/install-agent-integrations.sh` to symlink into Codex, Google Antigravity (`~/.gemini/config/` and T3 Code profiles), OpenCode, and Claude Code.
 6. **`systemd --user` units:** copy `config/systemd/agentvault-*` into `~/.config/systemd/user/` (updating the `backup-vault.sh` path in `agentvault-backup.service`), with `Linger=yes` enabled for your user:
    - `agentvault-livesync.service` — bidirectional E2EE LiveSync daemon.

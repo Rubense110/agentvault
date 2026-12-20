@@ -1,4 +1,4 @@
-# Global Multi-Agent Persistent Memory Protocol (AgentVault v2.6.0)
+# Global Multi-Agent Persistent Memory Protocol (AgentVault v2.6.1)
 
 Shared provider-agnostic Markdown vault at `~/agentvault` (CLI: `agentvault`).
 

@@ -1,4 +1,4 @@
-# Operations, Maintenance, Backups & Recovery (AgentVault v2.6.0)
+# Operations, Maintenance, Backups & Recovery (AgentVault v2.6.1)
 
 ## v2.6 quick reference
 

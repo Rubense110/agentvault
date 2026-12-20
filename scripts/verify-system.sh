@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducible verification suite for AgentVault v2.6.0.
+# Reproducible verification suite for AgentVault v2.6.1.
 # Conceptually separated into three selectable tiers:
 #   --unit         Deterministic software tests (portable, temp-only, zero personal-env dependency)
 #   --integration  Local LiveSync CLI + PouchDB + sandbox CLI/backup integration tests
@@ -474,9 +474,9 @@ if printf '%s' "$V25_JSON" | jq -e '
    && [[ "$V25_BR" != *"2026-12-01-demo-v2-pb1"* ]] \
    && [[ "$V25_BR_TIGHT" == *"ADR-001"* && "$V25_BR_TIGHT" == *"ADR-010"* && "$V25_BR_TIGHT" == *"Budget cap: omitted"* ]] \
    && [[ "$V25_SH_PB" == *"Closed Case Study"* && "$V25_SH_PB" == *"tail_sentinel_beyond_24k_cutoff"* && "$V25_SH_PB" != *"alpha filler sentence."* ]]; then
-    ok "v2.6.0 verify/brief/show checks passed (8KB soft brief + info downgrade, 0 BRANCH_MISMATCH_PATH on origin/main, worktree cap, ADR pinning, playbook 3/4 cap, global systems, WIKI_BUDGET_ADVISORY, clean --hop1-only, real selective #fragment show)"
+    ok "v2.6.1 verify/brief/show checks passed (8KB soft brief + info downgrade, 0 BRANCH_MISMATCH_PATH on origin/main, worktree cap, ADR pinning, playbook 3/4 cap, global systems, WIKI_BUDGET_ADVISORY, clean --hop1-only, real selective #fragment show)"
 else
-    fail "v2.6.0 verify/brief/show checks failed"
+    fail "v2.6.1 verify/brief/show checks failed"
 fi
 
 # 2h3. now set: valid write, >1500 B budget rejection, secret rejection

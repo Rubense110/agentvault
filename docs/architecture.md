@@ -1,4 +1,4 @@
-# Multi-Agent Persistent Memory Architecture (AgentVault v2.6.0)
+# Multi-Agent Persistent Memory Architecture (AgentVault v2.6.1)
 
 ## 1. Empirical Evolution & Architectural Decisions (`ADR-001` through `ADR-008`)
 
@@ -19,7 +19,7 @@
    - **Section-level FTS5 indexing (`##`):** any `wiki/` page `> 8 KB` (or vault Markdown `> 20 KB`) is split by `##` headings in `episodic.db` (sub-chunked if any section exceeds `16 KB`), eliminating silent 24,000-character tail truncation; `agentvault show` strips `#section` fragments cleanly.
    - **True Hop-1 `--hop1-only` & `BRANCH_MISMATCH_PATH` hygiene:** `--hop1-only` checks strictly `hop1_surface`, `manual_index`, and `vault_security`; default `verify` collapses `info`-level `active_adr` lines; `BRANCH_MISMATCH_PATH` is suppressed whenever an artifact exists on the repo's primary integration branch (`origin/develop` / `origin/main`).
    - **Wiki hygiene guardrails & authoring protocol:** `verify` flags active `playbooks > 14 KB` / `systems > 6 KB` (`WIKI_BUDGET_ADVISORY`) and `/tmp/` or temporary worktree paths inside active wiki notes, backed by a standardized on-demand Wiki Authoring Protocol in `SKILL.md` and `SCHEMA.md`.
-7. **v2.6.0** implements [ADR-006 through ADR-008](v26-audit/README.md). SQLite schema 3 and extractor 4 preserve provider identities and source lineage, classify adjacent messages by evidence and enforce unique canonical references. Scoped expansion checks current document access. UTF-8 page limits and optional focus revisions bound reads and protect concurrent edits.
+7. **v2.6.0 / v2.6.1** implement [ADR-006 through ADR-008](v26-audit/README.md). SQLite schema 3 and extractor 5 preserve provider identities and source lineage (including bare and chunked v2 legacy mappings), classify adjacent messages per project across both Codex and Antigravity, enforce unique canonical references and unique session IDs across sources, and prune stale sources before inserting moved sessions. Scoped expansion checks live disk permissions (including `doc:<id>` vault lookups and full frontmatter parsing). UTF-8 page limits and strict `--if-match` focus revisions bound reads and protect concurrent edits.
 
 ---
 

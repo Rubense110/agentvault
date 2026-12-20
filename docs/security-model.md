@@ -1,4 +1,4 @@
-# Security Model & Trust Boundaries (AgentVault v2.6.0)
+# Security Model & Trust Boundaries (AgentVault v2.6.1)
 
 > **Trust Model Summary:** AgentVault is a personal, single-operator tool running under a **cooperative trust model** — not a multi-tenant security boundary or an OS-level sandbox. Every defense below is designed to prevent accidental leakage, path escapes, cross-project confusion, and trivial prompt injection while staying lightweight on resource-constrained Linux hardware.
 
