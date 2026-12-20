@@ -1,4 +1,4 @@
-# Security Model & Trust Boundaries (AgentVault v2.5.2)
+# Security Model & Trust Boundaries (AgentVault v2.6.0)
 
 > **Trust Model Summary:** AgentVault is a personal, single-operator tool running under a **cooperative trust model** — not a multi-tenant security boundary or an OS-level sandbox. Every defense below is designed to prevent accidental leakage, path escapes, cross-project confusion, and trivial prompt injection while staying lightweight on resource-constrained Linux hardware.
 
@@ -48,3 +48,9 @@ Because the vault is shared across multiple agents, sessions, and personal Obsid
 
 - **Logical isolation (not multi-user security):** when `--project <slug>` is specified, `show`, `query`, and `recall` avoid pulling unrelated projects' notes, handoffs, or sessions (while intentionally including documented global/shared knowledge unless `--strict-project` is requested). This prevents cross-project context pollution; it is **not** a multi-tenant access control boundary.
 - **Operational policy boundaries:** zero access to personal Obsidian vaults outside `~/agentvault`, zero access to `~/.local/share/agentvault-livesync/settings.json` from agent turns, zero `sudo` or homeserver admin operations, and zero unsolicited background LLM consolidation ("dreaming").
+
+## v2.6 operational boundaries
+
+Treat session IDs, commit messages, headings, snippets and diagnostic text as untrusted input. Tool paths are compared with registered roots in memory. An extracted path never authorizes an operation. Index only visible user and assistant messages from compact transcripts. Redaction remains pattern-based and cannot identify every sensitive value. Keep derived indexes, rollback copies and private audit inputs under owner-only access. Publish aggregate metrics only.
+
+The `status` command checks local unit properties, archive and database ages and the last known backup refresh event. It does not open private LiveSync configuration or establish remote replication. `--if-match` detects competing cooperating writers under the project lock. External editors can bypass this protocol.

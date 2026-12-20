@@ -1,9 +1,27 @@
-# Operations, Maintenance, Backups & Recovery (AgentVault v2.5.2)
+# Operations, Maintenance, Backups & Recovery (AgentVault v2.6.0)
+
+## v2.6 quick reference
+
+Read human output one page at a time. Defaults in UTF-8 bytes are 8,000 for `brief`, 5,000 for `query` and `recall` and 6,000 for `show`. Keep the arguments and input stable between pages. Use `--max-bytes` to change human output size, `--page N` for continuation, `--full` for the entire selected output and `--limit` to control complete JSON results. Use `--outline` on Markdown to find anchors.
+
+```bash
+agentvault recall "migration" --project my-project --include-archived
+agentvault recall "migration" --project my-project --exclude-session "$session_id"
+agentvault show projects/my-project/NOW.md
+agentvault now set --project my-project --agent codex --dry-run < focus.md
+agentvault now set --project my-project --agent codex --if-match "$revision" --verify < focus.md
+agentvault index --stats --json
+agentvault status
+```
+
+Copy the revision from `show`. Exit 4 signals a stale revision. Re-read before retrying. Exit 3 on ambiguous episodic references requires a fresh, scoped lookup. A failed post-write verification reports that the replacement already happened. Use `&&` between dependent commands. Use `--rebuild` after changing extraction caps to resample existing content.
+
+A backup can succeed while indexing fails. Check the independent refresh message, last index success and local service state. Remote replication remains unverified by these checks.
 
 ## 1. Daily Workflow (Agents & Operator)
 
 ### 3-Hop Retrieval
-- **Hop 1 — Orientation & Live Git Truth (`<= 8 KB` soft budget):**
+- **Hop 1 — Orientation & Live Git Truth (`<= 8 KB` budget):**
   ```bash
   agentvault brief [slug]                # backward-compatible alias: agentvault context [slug]
   agentvault brief [slug] --all-decisions
@@ -29,11 +47,11 @@
 ### Operational Writes
 - **Atomically replace `NOW.md` (`<= 1,500 B`, enforces frontmatter and rejects secret patterns):**
   ```bash
-  cat <<'EOF' | agentvault now set --project knowledge --agent codex
+  cat <<'EOF' | agentvault now set --verify --project knowledge --agent codex
   - [VERIFIED] Current verified milestone state.
   - **Next:** Concrete next step.
   EOF
-  # Or from a file: agentvault now set --project knowledge --agent codex --file /path/to/now.md
+  # Or from a file: agentvault now set --verify --project knowledge --agent codex --file /path/to/now.md
   ```
 - **Record a milestone handoff (1 per milestone/transfer; intermediate sessions are covered by `recall`):**
   ```bash

@@ -1,6 +1,8 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# AgentVault (`v2.5.2`) — Persistent Multi-Agent Memory
+# AgentVault (`v2.6.0`) — Persistent Multi-Agent Memory
+
+[v2.6 release, audit results, reproduction and rollback](docs/v26-audit/README.md)
 
 A persistent, shared, provider-agnostic memory system for AI coding agents (**Codex**, **Google Antigravity** via T3 Code, and ready for **OpenCode** and **Claude Code**), with end-to-end encrypted (E2EE) remote sync via Self-hosted LiveSync.
 
@@ -17,7 +19,7 @@ Most agent memory setups fail in two predictable ways:
 AgentVault solves both structurally (validated across 89+ real production sessions from `v1` → `v2.5.1`):
 - **Hop 1 (`agentvault brief`, `<= 8 KB`):** replaces manual status files with a materialized view combining live Git state (`GIT_OPTIONAL_LOCKS=0`), enduring rules (`INVARIANTS.md <= 3 KB`), a disposable focus card (`NOW.md <= 1.5 KB`), auto-derived active ADRs, and a compact reference map.
 - **Hop 2 (`agentvault recall` / `query`, 0 LLM tokens):** local SQLite FTS5 BM25 search over the vault (`EXPERIMENTS.md` and long `wiki/` pages split by `##` headings), chunked Codex/Antigravity transcripts, and Git history — recovering unrecorded sessions without local LLM inference (note: returned snippets still consume normal prompt tokens when read by the agent). Under `--project <slug>`, project-owned docs rank first while including relevant global/shared vault knowledge (`--strict-project` restricts strictly to project-owned docs).
-- **Hop 3 (`agentvault show`):** selective read of a single `ADR-NNN`, `EXP-NNN`, `wiki/<slug>[#section]`, `handoff/<id>`, vault FTS5 ref, or indexed episodic chunk (`codex:<id>[#cN]`, `antigravity:<id>[#cN]`, `git:<proj>@<sha>`), wrapped in untrusted-data delimiters. Missing fragments fail explicitly rather than dumping whole files.
+- **Hop 3 (`agentvault show`):** selective read of a single `ADR-NNN`, `EXP-NNN`, `wiki/<slug>[#section]`, `handoff/<id>`, vault FTS5 ref, or indexed episodic chunk (`codex:<id>[#cN-digest]`, `antigravity:<id>[#cN-digest]`, `git:<proj>@<sha>`), wrapped in untrusted-data delimiters. Missing fragments fail explicitly rather than dumping whole files.
 
 ---
 
@@ -65,7 +67,7 @@ AgentVault solves both structurally (validated across 89+ real production sessio
 | :--- | :--- | :---: | :--- |
 | **Obsidian Vault** | `~/agentvault` | Yes (E2EE) | Shared Markdown memory (4 zones + governance). |
 | **Control Repo (this repo)** | `<repo-dir>` | **No** | `bin/agentvault` CLI, scripts, test suite, and `config/` templates. |
-| **`agentvault` CLI v2.5.2** | `~/.local/bin/agentvault` | **No** | Symlink to `bin/agentvault` (`brief`, `recall`, `query`, `show`, `now set`, `verify`, `hygiene-report`, `index`, `handoff`, `init-project`, `lock`, `backup`, `conflicts`). |
+| **`agentvault` CLI v2.6.0** | `~/.local/bin/agentvault` | **No** | Symlink to `bin/agentvault` (`brief`, `recall`, `query`, `show`, `now set`, `verify`, `hygiene-report`, `index`, `handoff`, `init-project`, `lock`, `backup`, `conflicts`). |
 | **SQLite FTS5 Episodic Index** | `~/.local/share/agentvault-index/episodic.db` (`0600`) | **No** | Zero-token local FTS5 index across vault, Codex/AG sessions, and Git, with pre-insert secret redaction. |
 | **LiveSync DB & Settings** | `~/.local/share/agentvault-livesync` (`0700`) | **No** | Decoupled PouchDB state and `settings.json` (`0600`) holding CouchDB credentials & E2EE passphrase. |
 | **Local Backups** | `~/.local/share/agentvault-backups` (`0700`) | **No** | Local Git snapshot repo + 14-day `.tar.gz` archives; each run incrementally refreshes `episodic.db`. |
@@ -80,12 +82,12 @@ AgentVault solves both structurally (validated across 89+ real production sessio
 
 ```text
 .
-├── bin/agentvault                      # Full v2.5.2 CLI (Python 3 stdlib)
+├── bin/agentvault                      # Full v2.6.0 CLI (Python 3 stdlib)
 ├── config/
 │   ├── agents/                         # Portable templates for ~/.agents/{AGENTS.md,hooks.json,skills/agent-memory/SKILL.md}
 │   └── systemd/                        # Portable templates for systemd --user units
 ├── docs/
-│   ├── architecture.md                 # Full v2.5.2 architecture, 4 zones, FTS5 design, and wiki protocol
+│   ├── architecture.md                 # Full v2.6.0 architecture, 4 zones, FTS5 design, and wiki protocol
 │   ├── installation.md                 # Host setup, SSH LiveSync bootstrap, and Obsidian device onboarding
 │   ├── operations-and-maintenance.md   # Daily CLI workflows, backups, recovery, and conflict resolution
 │   └── security-model.md               # Cooperative trust model, E2EE scope, containment, and secret guards
@@ -118,8 +120,14 @@ agentvault query "regex" --project <slug> [--zone experiments|decisions|wiki|...
 agentvault show <ADR-NNN|EXP-NNN|wiki/<slug>[#sec]|handoff/<id>> --project <slug>
 
 # Atomic NOW.md update and per-milestone handoff
-agentvault now set --project <slug> --agent <codex|antigravity> --file /path/to/now.md
+agentvault now set --verify --project <slug> --agent <codex|antigravity> --file /path/to/now.md
 agentvault handoff --project <slug> --agent <codex|antigravity> --title "Milestone summary"
+
+# v2.6 inspection and selective reading
+agentvault index --stats --json
+agentvault show wiki/playbooks/<slug> --outline
+agentvault show <ref> --page 2
+agentvault show projects/<slug>/NOW.md          # Includes revision for --if-match
 
 # Verification, episodic indexing, and 0-token hygiene diagnostic
 agentvault verify [project] --hop1-only          # Fast & clean: hop1_surface + manual_index + security
@@ -142,7 +150,7 @@ python3 scripts/benchmark_resources.py
 
 ## Documentation
 
-- [Architecture & Design Evolution (v1 → v2.5.2)](docs/architecture.md)
+- [Architecture & Design Evolution (v1 → v2.6.0)](docs/architecture.md)
 - [Installation, SSH LiveSync Bootstrap & Obsidian Setup](docs/installation.md)
 - [Operations, Maintenance, Backups & Conflict Resolution](docs/operations-and-maintenance.md)
 - [Security Model, E2EE & Prompt-Injection Defense](docs/security-model.md)

@@ -1,6 +1,6 @@
-# Multi-Agent Persistent Memory Architecture (AgentVault v2.5.2)
+# Multi-Agent Persistent Memory Architecture (AgentVault v2.6.0)
 
-## 1. Empirical Evolution & Architectural Decisions (`ADR-001`..`ADR-005` + v2.5.1)
+## 1. Empirical Evolution & Architectural Decisions (`ADR-001` through `ADR-008`)
 
 1. **4-Zone Markdown Memory Without a Vector DB (`ADR-001`):** adapts Andrej Karpathy's **LLM Wiki** pattern (incremental Markdown compilation) with explicit operational zones, ~0 MB idle RAM overhead, and deterministic `<10 ms` search via `ripgrep`.
 2. **Decoupled Self-Hosted LiveSync Storage (`ADR-002`):** Self-hosted LiveSync CLI `1.0.52` keeps its local PouchDB database and `settings.json` (`0600`) strictly outside the vault (`~/.local/share/agentvault-livesync`, `0700`) under `systemd --user`.
@@ -19,6 +19,7 @@
    - **Section-level FTS5 indexing (`##`):** any `wiki/` page `> 8 KB` (or vault Markdown `> 20 KB`) is split by `##` headings in `episodic.db` (sub-chunked if any section exceeds `16 KB`), eliminating silent 24,000-character tail truncation; `agentvault show` strips `#section` fragments cleanly.
    - **True Hop-1 `--hop1-only` & `BRANCH_MISMATCH_PATH` hygiene:** `--hop1-only` checks strictly `hop1_surface`, `manual_index`, and `vault_security`; default `verify` collapses `info`-level `active_adr` lines; `BRANCH_MISMATCH_PATH` is suppressed whenever an artifact exists on the repo's primary integration branch (`origin/develop` / `origin/main`).
    - **Wiki hygiene guardrails & authoring protocol:** `verify` flags active `playbooks > 14 KB` / `systems > 6 KB` (`WIKI_BUDGET_ADVISORY`) and `/tmp/` or temporary worktree paths inside active wiki notes, backed by a standardized on-demand Wiki Authoring Protocol in `SKILL.md` and `SCHEMA.md`.
+7. **v2.6.0** implements [ADR-006 through ADR-008](v26-audit/README.md). SQLite schema 3 and extractor 4 preserve provider identities and source lineage, classify adjacent messages by evidence and enforce unique canonical references. Scoped expansion checks current document access. UTF-8 page limits and optional focus revisions bound reads and protect concurrent edits.
 
 ---
 
@@ -57,7 +58,7 @@
 2. **Hop 2 — Local Deterministic Search (`recall` first, `query` for exact regex/zone scans):**
    - **`agentvault recall "<terms>" [--project <slug>] [--strict-project] [--source all|vault|sessions|git]`:** BM25-ranked SQLite FTS5 search with safe tokenization (`AND` with `OR` fallback), automatic incremental refresh when `> 5 min` stale (with explicit stale-index fallback warning if refresh fails), and explicit error statuses (`ok`, `index_missing`, `refresh_failed`, `db_locked`, `db_corrupt`, `db_error`, `query_error`). Under `--project <slug>`, project-owned docs rank first while including relevant `global` / explicitly `projects:`-shared vault notes unless `--strict-project` is passed; ambiguous sessions are conservatively tagged `unassigned`.
    - **`agentvault query "<pattern>" [--project <slug>] [--zone experiments|decisions|wiki|...]`:** zone-prioritized `ripgrep` (`--no-follow`) search tagging ADR matches with `[ACTIVE]` or `[SUPERSEDED by ADR-XXX]`.
-3. **Hop 3 — `agentvault show <id> [--project <slug>]`:** selective read of `ADR-NNN`, `EXP-NNN`, `wiki/<slug>[#sec]`, `handoff/<id>`, FTS5 vault refs (`projects/...`, `global/...`), or episodic chunks (`codex:<id>[#cN]`, `antigravity:<id>[#cN]`, `git:<proj>@<sha>`, `doc:<id>`), strictly path-contained and wrapped in untrusted-data delimiters. Missing `#section` fragments fail loudly instead of dumping entire files.
+3. **Hop 3 — `agentvault show <id> [--project <slug>]`:** selective read of `ADR-NNN`, `EXP-NNN`, `wiki/<slug>[#sec]`, `handoff/<id>`, FTS5 vault refs (`projects/...`, `global/...`), or episodic chunks (`codex:<id>[#cN-digest]`, `antigravity:<id>[#cN-digest]`, `git:<proj>@<sha>`, `doc:<id>`), strictly path-contained and wrapped in untrusted-data delimiters. Missing `#section` fragments fail loudly instead of dumping entire files.
 
 ---
 
@@ -67,9 +68,11 @@
 - **Engine:** Python 3 built-in `sqlite3` + `FTS5` virtual tables (zero external packages, zero embeddings, zero resident daemons).
 - **Incrementally indexed sources (tracked by `mtime`/`size`):**
   1. **Vault Markdown:** `EXPERIMENTS.md` split per `## EXP-NNN`; any `wiki/` file `> 8 KB` or vault file `> 20 KB` split per `##` heading (sub-chunked at `14–16 KB` so zero tail bytes are ever truncated).
-  2. **Codex sessions (`~/.codex/sessions/**/*.jsonl`):** strips system/tool boilerplate and chunks user/assistant turns preserving opening context and closing outcomes.
-  3. **Antigravity sessions (`transcript.jsonl` compact only):** never reads `transcript_full.jsonl`.
-  4. **Git history:** latest `200` commits per registered project repository.
+  2. **Codex sessions (`~/.codex/sessions/**/*.jsonl`):** strips system/tool boilerplate and chunks user/assistant turns preserving opening context and closing outcomes. The first valid provider ID owns the file. An embedded parent history is skipped until the child boundary. Unresolved boundaries are counted by `index --stats`.
+  3. **Antigravity sessions (`transcript.jsonl` compact only):** indexes visible messages only. Structured tool arguments may identify a workspace. Tool output and private reasoning are excluded.
+  4. **Git history:** up to 200 commits reachable from HEAD plus up to 32 outside HEAD on local and remote-tracking branches. The branch tip fingerprint invalidates the incremental cache. Only local Git data is read.
+- **Session references** use a provider ID, original ordinal and twelve hexadecimal digits of the redacted chunk digest. A changed chunk invalidates old canonical links. Numeric `doc:` references are local to one database generation. Only unique legacy prefixes resolve. Migration maps positional aliases to matching source and body, rejecting changed or ambiguous chunks.
+- **Scope** is stored in `document_projects` with ownership, sharing and evidence. An exact registered path or explicit operation can move a segment between projects. Ordinary name mentions have no effect. Archives require `--include-archived` in searches. Exact ADR, EXP, handoff and commit identifiers take priority, then ordinary queries favor current records and use BM25 within groups.
 - **Refresh triggers:** automatic on `recall` when `> 5 min` stale, every 2 hours inside `scripts/backup-vault.sh`, and on demand via `agentvault index [--rebuild]`.
 
 ---
