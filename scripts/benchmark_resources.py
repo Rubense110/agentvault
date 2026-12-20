@@ -422,6 +422,8 @@ def main() -> int:
             "index_incremental_noop": idx_noop,
             "index_incremental_changed": idx_changed,
             "brief": brief_m,
+            "verify_hop1": repeat_measured([*cli, "verify", "alpha", "--hop1-only"], env, runs=args.runs),
+            "verify_full": repeat_measured([*cli, "verify", "alpha"], env, runs=args.runs),
             "recall_hot": recall_hot,
             "recall_stale_refresh": recall_stale,
             "show_adr": show_adr,

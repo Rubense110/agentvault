@@ -638,7 +638,7 @@ class TestFix04SelectiveShow(AgentVaultBaseTest):
         conn = sqlite3.connect(str(self.idx_db))
         ext_ver = conn.execute("SELECT value FROM schema_meta WHERE key = 'extractor_version'").fetchone()[0]
         conn.close()
-        self.assertEqual(ext_ver, "3")
+        self.assertEqual(ext_ver, "4")
 
 
 class TestFix05EpisodicCoverage(AgentVaultBaseTest):

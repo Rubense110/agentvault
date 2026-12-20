@@ -116,6 +116,11 @@ fi
 find "$ARCHIVE_DIR" -maxdepth 1 -type f -name 'agentvault-*.tar.gz' -mtime +"$RETENTION_DAYS" -delete
 
 # Refresh zero-token SQLite FTS5 episodic index incrementally (unless disabled)
-if [ "${AGENTVAULT_INDEX_DB:-}" != "disabled" ] && [ -x "$HOME/.local/bin/agentvault" ]; then
-    "$HOME/.local/bin/agentvault" index --quiet || true
+CLI="${AGENTVAULT_CLI:-$HOME/.local/bin/agentvault}"
+if [ "${AGENTVAULT_INDEX_DB:-}" != "disabled" ]; then
+    if [ -x "$CLI" ] && "$CLI" index --quiet; then
+        echo "[OK] Index refresh completed."
+    else
+        echo "[WARN] Backup completed but index refresh failed." >&2
+    fi
 fi

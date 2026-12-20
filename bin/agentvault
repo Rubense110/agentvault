@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agentvault — Provider-agnostic CLI for AgentVault v2.5.2 (Materialized-View + Live-Git + FTS5 Episodic Index).
+"""agentvault — Provider-agnostic CLI for AgentVault v2.6.0 (Materialized-View + Live-Git + FTS5 Episodic Index).
 
 Python 3 standard library only (including sqlite3 FTS5).
 Commands:
@@ -17,6 +17,9 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
+from dataclasses import dataclass
 import datetime as dt
 import fcntl
 import hashlib
@@ -1495,7 +1498,7 @@ def cmd_query(args: argparse.Namespace) -> int:
             "*.md",
             "--max-count",
             str(args.max_per_file),
-            args.term,
+            "--", args.term,
             *[str(t) for t in targets],
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -1521,8 +1524,21 @@ def cmd_query(args: argparse.Namespace) -> int:
                         break
 
     matches: list[str] = []
-    for rel_ln in sorted(raw_rel_lines, key=query_sort_key)[: args.max_results]:
+    for rel_ln in sorted(raw_rel_lines, key=query_sort_key):
+        if len(matches) >= args.max_results:
+            break
         file_part = rel_ln.split(":", 1)[0]
+        if file_part.startswith("wiki/"):
+            path = VAULT_DIR / file_part
+            if not resolve_contained_path(VAULT_DIR / "wiki", path, trusted_root=VAULT_DIR, must_exist=True):
+                continue
+            meta, _ = parse_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
+            if project and not _wiki_visible_for_project(path, meta, project):
+                continue
+            if meta.get("status") == "archived" and not args.include_archived:
+                continue
+        if project and file_part.startswith("handoffs/") and _handoff_project(VAULT_DIR / file_part, [project]) != project:
+            continue
         badge = adr_badges.get(file_part)
         matches.append(f"{badge} {rel_ln}" if badge else rel_ln)
 
@@ -1761,7 +1777,7 @@ def _extract_exp_section(text: str, exp_id: str, part_num: int | None = None) ->
     Uses redacted body when resolving chunked parts to guarantee 1:1 chunk-boundary parity with `_extract_vault_docs`.
     """
     _, raw_body = parse_frontmatter(text)
-    body = redact_secrets(raw_body) if part_num is not None else raw_body
+    body = redact_secrets(raw_body)
     lines = body.splitlines()
     start_idx = None
     end_idx = len(lines)
@@ -1800,12 +1816,28 @@ def _show_file_or_fragment(
     frag: str | None,
     *,
     extra_header: str = "",
+    outline: bool = False,
 ) -> int:
     """Render full file or exact requested `#fragment` (failing loudly on missing fragments)."""
-    raw_text = path.read_text(encoding="utf-8", errors="replace")
+    data = path.read_bytes()
+    if path.name == "NOW.md":
+        extra_header += " | revision=" + _revision(data)
+    raw_text = redact_secrets(data.decode("utf-8", errors="replace"))
     meta, body = parse_frontmatter(raw_text)
     doc_title = str(meta.get("title") or extract_h1(body) or path.stem).strip()
 
+    if meta.get("status") == "archived":
+        extra_header += " | ARCHIVED"
+    if outline:
+        parsed = _parse_markdown_h2_sections(
+            body, section_chunk_chars=_int_env("AGENTVAULT_INDEX_DOC_CHUNK_CHARS", 14000, min_val=1000),
+            max_doc_chunks=_int_env("AGENTVAULT_INDEX_MAX_DOC_CHUNKS", 64, min_val=1))
+        print(UNTRUSTED_BEGIN)
+        print(f"[Outline: {rel}{extra_header}]")
+        for key in parsed["ordered_frags"]:
+            print(f"{rel}#{key}  {parsed['fragments'][key]['heading']}")
+        print(UNTRUSTED_END)
+        return 0
     if frag is None:
         print(UNTRUSTED_BEGIN)
         hdr = f"[File: {rel}{extra_header}]"
@@ -1860,38 +1892,36 @@ def _show_episodic_ref(ref_base: str, frag: str | None, explicit_project: str | 
         return 1
 
     try:
-        rows: list[tuple[Any, ...]] = []
+        fields = "id, source_type, project, ts, ref, title, body, source_key, shared_projects"
+        params = []
         if ref_base.startswith("doc:"):
-            doc_id_str = ref_base[4:].strip()
-            if not doc_id_str.isdigit():
-                print(f"Invalid episodic doc id: {ref_base}", file=sys.stderr)
+            num = ref_base[4:]
+            if not num.isdigit() or len(num) > 18 or frag:
+                print("Invalid document number", file=sys.stderr)
                 return 2
-            rows = conn.execute(
-                "SELECT id, source_type, project, ts, ref, title, body FROM docs WHERE id = ?",
-                (int(doc_id_str),),
-            ).fetchall()
+            condition = "id = ?"
+            params.append(int(num))
+        elif ref_base.startswith(("codex:", "antigravity:")):
+            prefix = ref_base.split(":", 1)[1]
+            if not re.fullmatch(r"[a-zA-Z0-9._-]{8,}", prefix):
+                print("Invalid session identifier", file=sys.stderr)
+                return 2
+            condition = "substr(ref,1,length(?)) = ?"
+            params.extend((ref_base, ref_base))
         else:
-            full_ref = f"{ref_base}#{frag}" if frag else ref_base
-            rows = conn.execute(
-                "SELECT id, source_type, project, ts, ref, title, body FROM docs WHERE ref = ? ORDER BY id ASC",
-                (full_ref,),
-            ).fetchall()
-            if not rows and frag is None:
-                rows = conn.execute(
-                    "SELECT id, source_type, project, ts, ref, title, body FROM docs WHERE ref = ? OR ref LIKE ? ORDER BY id ASC",
-                    (ref_base, f"{ref_base}#%"),
-                ).fetchall()
-            elif not rows and frag is not None:
-                # Backward compat: old DB stored same bare ref for all chunks with title "(k/n)"
-                m_c = re.fullmatch(r"c(\d+)", frag.lower())
-                if m_c:
-                    idx_req = int(m_c.group(1))
-                    bare_rows = conn.execute(
-                        "SELECT id, source_type, project, ts, ref, title, body FROM docs WHERE ref = ? ORDER BY id ASC",
-                        (ref_base,),
-                    ).fetchall()
-                    if 1 <= idx_req <= len(bare_rows):
-                        rows = [bare_rows[idx_req - 1]]
+            condition = "ref = ?"
+            params.append(ref_base if not frag else f"{ref_base}#{frag}")
+        if explicit_project:
+            condition += " AND (project=? OR instr(shared_projects,?)>0 OR (source_type='vault' AND project='global'))"
+            params.extend((explicit_project, f",{explicit_project},"))
+        rows = conn.execute(f"SELECT {fields} FROM docs WHERE {condition} ORDER BY id", params).fetchall()
+        candidates = sorted({row[4].split("#")[0] for row in rows})
+        if len(candidates) > 1:
+            print("Ambiguous session. Use one of: " + ", ".join(candidates[:8]), file=sys.stderr)
+            return 3
+        if frag and ref_base.startswith(("codex:", "antigravity:")):
+            rows = [r for r in rows if r[4].partition("#")[2] == frag or
+                    (re.fullmatch(r"c\d+", frag) and r[4].partition("#")[2].startswith(frag + "-"))]
     except sqlite3.Error as exc:
         print(f"Episodic index read error: {exc}", file=sys.stderr)
         return 1
@@ -1903,19 +1933,8 @@ def _show_episodic_ref(ref_base: str, frag: str | None, explicit_project: str | 
         print(f"Episodic reference not found in index: {target_label}", file=sys.stderr)
         return 1
 
-    if explicit_project:
-        allowed = [r for r in rows if str(r[2]) == explicit_project]
-        if not allowed:
-            print(
-                f"Episodic reference '{ref_base}' does not belong to project '{explicit_project}' "
-                f"(omit `--project` to inspect across projects).",
-                file=sys.stderr,
-            )
-            return 1
-        rows = allowed
-
     chosen = rows[0]
-    doc_id, src_type, proj, ts, ref_val, title, body = chosen
+    doc_id, src_type, proj, ts, ref_val, title, body = chosen[:7]
     print(UNTRUSTED_BEGIN)
     print(f"[Episodic: {ref_val} | doc:{doc_id} | Source: {src_type} | Project: {proj} | Date: {ts} | Title: {title}]")
     print(str(body).rstrip())
@@ -1933,6 +1952,10 @@ def _show_episodic_ref(ref_base: str, frag: str | None, explicit_project: str | 
 
 def cmd_show(args: argparse.Namespace) -> int:
     target = args.id.strip()
+    outline = getattr(args, "outline", False)
+    if outline and ("#" in target or target.startswith(("codex:", "antigravity:", "git:", "doc:", "EXP-"))):
+        print("Use --outline on an entire Markdown document.", file=sys.stderr)
+        return 2
     if not target or "\x00" in target:
         print("Invalid empty show target.", file=sys.stderr)
         return 2
@@ -1969,7 +1992,7 @@ def cmd_show(args: argparse.Namespace) -> int:
             rec["path"],
             rel,
             frag,
-            extra_header=f" | Derived Status: {adr_status_badge(rec)}",
+            outline=outline, extra_header=f" | Derived Status: {adr_status_badge(rec)}",
         )
 
     # 2. Bare EXP-NNN[-pK]
@@ -2038,7 +2061,10 @@ def cmd_show(args: argparse.Namespace) -> int:
             return 1
         if explicit_project:
             wmeta, _ = parse_frontmatter(found.read_text(encoding="utf-8", errors="replace")[:2048])
-            if not _wiki_visible_for_project(found, wmeta, explicit_project, include_global=True):
+            if (explicit_project == "unassigned" and
+                    _extract_vault_docs(VAULT_DIR, found, _build_project_hints(VAULT_DIR)[0])[0] == "unassigned"):
+                pass
+            elif not _wiki_visible_for_project(found, wmeta, explicit_project, include_global=True):
                 print(
                     f"Wiki note '{found.relative_to(VAULT_DIR)}' belongs to another project "
                     f"(blocked under `--project {explicit_project}`).",
@@ -2046,7 +2072,7 @@ def cmd_show(args: argparse.Namespace) -> int:
                 )
                 return 1
         rel = str(found.relative_to(VAULT_DIR))
-        return _show_file_or_fragment(found, rel, frag)
+        return _show_file_or_fragment(found, rel, frag, outline=outline)
 
     # 4. handoff/<substr>[#section] or handoffs/<name>[#section] (FIX-01 containment + FIX-09 isolation)
     if base_target.startswith("handoff/") or base_target.startswith("handoffs/"):
@@ -2082,7 +2108,7 @@ def cmd_show(args: argparse.Namespace) -> int:
                 return 1
         found = matches[0]
         rel = str(found.relative_to(VAULT_DIR))
-        return _show_file_or_fragment(found, rel, frag)
+        return _show_file_or_fragment(found, rel, frag, outline=outline)
 
     # 5. Full vault refs emitted by FTS5 (`projects/<p>/...[#frag]`, `global/...[#frag]`)
     if base_target.startswith("projects/"):
@@ -2137,7 +2163,7 @@ def cmd_show(args: argparse.Namespace) -> int:
                     extra_hdr = f" | Derived Status: {adr_status_badge(r)}"
                     break
         rel = str(cand.relative_to(VAULT_DIR))
-        return _show_file_or_fragment(cand, rel, frag, extra_header=extra_hdr)
+        return _show_file_or_fragment(cand, rel, frag, extra_header=extra_hdr, outline=outline)
 
     if base_target.startswith("global/"):
         rel_sub = base_target[len("global/") :]
@@ -2150,7 +2176,7 @@ def cmd_show(args: argparse.Namespace) -> int:
             print(f"Global note not found or outside authorized directory: {target}", file=sys.stderr)
             return 1
         rel = str(cand.relative_to(VAULT_DIR))
-        return _show_file_or_fragment(cand, rel, frag)
+        return _show_file_or_fragment(cand, rel, frag, outline=outline)
 
     print(
         f"Unsupported show id '{target}'. Use ADR-NNN, EXP-NNN, wiki/<slug>[#sec], handoff/<substr>, "
@@ -2197,6 +2223,7 @@ def verify_vault(
     max_invariants_bytes: int = 3000,
     max_brief_bytes: int = 8000,
     max_index_bytes: int = 4096,
+    hop1_only: bool = False,
 ) -> dict[str, Any]:
     findings: list[dict[str, Any]] = []
 
@@ -2419,6 +2446,8 @@ def verify_vault(
         seen_drift_findings: set[tuple[str, str]] = set()
 
         for p, base_scope in scoped_files:
+            if hop1_only and base_scope not in HOP1_SCOPES:
+                continue
             rel = str(p.relative_to(vault))
             text = p.read_text(encoding="utf-8", errors="replace")
             meta, body = parse_frontmatter(text)
@@ -2898,6 +2927,7 @@ def _filter_report_findings(report: dict[str, Any], allowed_scopes: set[str], in
 def cmd_verify(args: argparse.Namespace) -> int:
     report = verify_vault(
         vault=VAULT_DIR,
+        hop1_only=getattr(args, "hop1_only", False),
         project=getattr(args, "project", None),
         explicit_repo=getattr(args, "repo", None),
         max_now_bytes=getattr(args, "max_now_bytes", 1500),
@@ -3121,6 +3151,14 @@ def cmd_hygiene_report(args: argparse.Namespace) -> int:
 # Subcommand: now set (Structured Write Helper for NOW.md)
 # ---------------------------------------------------------------------------
 
+def _revision(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:20]
+
+
+def _now_revision(path: Path) -> str:
+    return _revision(path.read_bytes()) if path.is_file() else "missing"
+
+
 def cmd_now_set(args: argparse.Namespace) -> int:
     slug = slugify(args.project)
     agent = slugify(args.agent)
@@ -3190,17 +3228,30 @@ def cmd_now_set(args: argparse.Namespace) -> int:
     )
 
     size_bytes = len(content.encode("utf-8"))
+    if args.dry_run:
+        n = len(body.encode())
+        print(f"body={n} metadata={size_bytes-n} total={size_bytes} remaining={1500-size_bytes} bytes")
     if size_bytes > 1500 and not args.force:
         print(
-            f"Refusing to write NOW.md: {size_bytes} B exceeds 1500 B budget (pass --force to override)",
+            f"Refusing to write NOW.md: {size_bytes} B exceeds 1500 B budget (remove {size_bytes-1500} bytes)",
             file=sys.stderr,
         )
         return 1
 
+    if args.dry_run:
+        return 0
     with acquire_lock(f"now-{slug}"):
+        if args.if_match and args.if_match != _now_revision(now_path):
+            print("Revision conflict. Reload NOW before replacing it.", file=sys.stderr)
+            return 4
         atomic_write(now_path, content)
 
-    print(f"Updated {now_path} ({size_bytes} B / 1500 B)")
+    print(f"Updated {now_path} ({size_bytes} B / 1500 B) revision={_revision(content.encode())}")
+    if args.verify:
+        rc = cmd_verify(argparse.Namespace(project=slug, hop1_only=True, strict=True))
+        if rc:
+            print("Write completed but verification failed.", file=sys.stderr)
+        return rc
     return 0
 
 
@@ -3208,8 +3259,8 @@ def cmd_now_set(args: argparse.Namespace) -> int:
 # Zero-Token SQLite FTS5 Episodic Index (`index` & `recall`) — FIX-05/06/07/09
 # ---------------------------------------------------------------------------
 
-INDEX_SCHEMA_VERSION = "2"
-INDEX_EXTRACTOR_VERSION = "3"
+INDEX_SCHEMA_VERSION = "3"
+INDEX_EXTRACTOR_VERSION = "4"
 
 
 def _index_db_has_current_schema(db_path: Path) -> bool:
@@ -3241,6 +3292,7 @@ def _open_index_db(db_path: Path, rebuild: bool = False) -> sqlite3.Connection:
     if rebuild and db_path.exists():
         db_path.unlink()
     conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA journal_mode=DELETE")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(
@@ -3257,6 +3309,8 @@ def _open_index_db(db_path: Path, rebuild: bool = False) -> sqlite3.Connection:
             mtime_ns INTEGER NOT NULL,
             size_bytes INTEGER NOT NULL,
             meta TEXT NOT NULL DEFAULT '',
+            parent_id TEXT NOT NULL DEFAULT '',
+            extraction_status TEXT NOT NULL DEFAULT 'ok',
             indexed_at TEXT NOT NULL
         );
 
@@ -3266,6 +3320,7 @@ def _open_index_db(db_path: Path, rebuild: bool = False) -> sqlite3.Connection:
             source_type TEXT NOT NULL,
             project TEXT NOT NULL,
             shared_projects TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active',
             ts TEXT NOT NULL,
             title TEXT NOT NULL,
             ref TEXT NOT NULL,
@@ -3275,7 +3330,15 @@ def _open_index_db(db_path: Path, rebuild: bool = False) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_docs_source_key ON docs(source_key);
         CREATE INDEX IF NOT EXISTS idx_docs_project ON docs(project);
         CREATE INDEX IF NOT EXISTS idx_docs_source_type ON docs(source_type);
-        CREATE INDEX IF NOT EXISTS idx_docs_ref ON docs(ref);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_docs_ref ON docs(ref);
+        CREATE TABLE IF NOT EXISTS document_projects (
+            doc_id INTEGER NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
+            project TEXT NOT NULL,
+            relationship TEXT NOT NULL,
+            evidence TEXT NOT NULL,
+            PRIMARY KEY(doc_id, project)
+        );
+        CREATE INDEX IF NOT EXISTS idx_scope ON document_projects(project,doc_id);
 
         CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
             title,
@@ -3543,10 +3606,7 @@ def _extract_vault_docs(
             project = shared_list[0] if len(shared_list) == 1 else "shared"
         else:
             matched = [slug for slug in known_slugs if _wiki_matches_project(path, meta, slug)]
-            if len(matched) == 1:
-                project = matched[0]
-            else:
-                project = "global"
+            project = matched[0] if len(matched) == 1 else "unassigned"
     elif parts[0] == "global":
         project = "global"
 
@@ -3647,11 +3707,72 @@ def _msg_sig(role: str, text: str) -> str:
     return hashlib.sha1(f"{role}:{text}".encode("utf-8", errors="replace")).hexdigest()
 
 
+@dataclass(frozen=True)
+class SessionChunk:
+    ts: str
+    title: str
+    ref: str
+    body: str
+    project: str
+    shared: tuple[str, ...]
+    evidence: str
+
+
+def _project_signals(text, repos):
+    # Compare against registered roots only. Never open paths found in conversations.
+    if "/" not in text and "agentvault" not in text:
+        return set()
+    return {slug for slug, root in repos.items()
+            if (str(root) in text and re.search(r"(?<![\w./-])" + re.escape(str(root)) + r"(?=/|[^\w.-]|$)", text))
+            or ("agentvault" in text and re.search(r"\bagentvault\s+(?:brief\s+|(?:now set|handoff|init-project)\s+(?:[^\n;|]*?--project\s+)?)"
+                         + re.escape(slug) + r"(?=[^\w-]|$)", text))}
+
+
+def _session_chunks(base, ts, messages, primary, repos, hints):
+    """Chunk adjacent messages only while their scope is identical."""
+    groups = []
+    for pos, (role, raw) in enumerate(messages):
+        text = redact_secrets(raw)
+        roots = _project_signals(text, repos)
+        action = hints.get(pos, set())
+        # A structured operation can corroborate an exact slug in its reply.
+        matches = {p for p in action if re.search(r"(?<![\w-])"+re.escape(p)+r"(?![\w-])", text)}
+        targets = roots or matches or (action if len(action) == 1 else set())
+        if len(targets) > 1:
+            scope = ("shared", tuple(sorted(targets)), "explicit-roots")
+        elif targets:
+            scope = (next(iter(targets)), (), "path" if roots else "operation")
+        else:
+            scope = (primary, (), "workspace")
+        if not groups or groups[-1][0][:2] != scope[:2]:
+            groups.append((scope, []))
+        groups[-1][1].append((role, text))
+
+    size = _int_env("AGENTVAULT_INDEX_CHUNK_CHARS", 4000, min_val=500)
+    limit = _int_env("AGENTVAULT_INDEX_MAX_SESSION_CHUNKS", 256, min_val=1)
+    msg_limit = _int_env("AGENTVAULT_INDEX_MAX_MSG_CHARS", 0, min_val=0)
+    docs = []
+    truncated = 0
+    for (owner, shared, reason), group in groups:
+        chunks, _, count = _chunk_messages_counted(group, size, 0, msg_limit)
+        truncated += count
+        for chunk in chunks:
+            idx = len(docs) + 1
+            title = truncate_text(" ".join(chunk.split()), 80)
+            # Reject stale references after edits, resegmentation or sampling changes.
+            rev = hashlib.sha256(chunk.encode()).hexdigest()[:12]
+            docs.append(SessionChunk(ts, title, f"{base}#c{idx}-{rev}", chunk, owner, shared, reason))
+    total = len(docs)
+    if total > limit:
+        docs = [docs[round(i * (total - 1) / max(1, limit - 1))] for i in range(limit)]
+    return primary, docs, total - len(docs), truncated
+
+
 def _extract_codex_docs(
     path: Path,
     known_slugs: list[str],
     project_repos: dict[str, Path],
-) -> tuple[str, list[tuple[str, str, str, str]], int]:
+) -> tuple[str, list[SessionChunk], int, int, str, bool]:
     st = path.stat()
     fallback_ts = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).strftime("%Y-%m-%d")
     ts = fallback_ts
@@ -3659,6 +3780,11 @@ def _extract_codex_docs(
     cwds: list[str] = []
     messages: list[tuple[str, str]] = []
     seen_recent: set[str] = set()
+    hints = {}
+    workspace = set()
+    pending = set()
+    inherited = False
+    parent = ""
 
     with path.open("r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -3676,10 +3802,27 @@ def _extract_codex_docs(
             if not isinstance(payload, dict):
                 payload = {}
 
+            if rec_type == "session_meta" and session_id:
+                # Fork rollouts can embed the entire parent, including its metadata.
+                if (payload.get("id") or payload.get("session_id")) != session_id:
+                    inherited = True
+                continue
+            if rec_type == "event_msg" and payload.get("type") == "thread_settings_applied":
+                if inherited:
+                    messages.clear()
+                    hints.clear()
+                    seen_recent.clear()
+                    pending.clear()
+                    workspace.clear()
+                    inherited = False
+                continue
+            if inherited:
+                continue
             if rec_type == "session_meta":
-                sid = str(payload.get("session_id") or payload.get("id") or "").strip()
+                sid = str(payload.get("id") or payload.get("session_id") or "").strip()
                 if sid:
                     session_id = sid
+                    parent = str(payload.get("parent_thread_id") or payload.get("forked_from_id") or "")
                 if payload.get("timestamp"):
                     ts = str(payload["timestamp"])[:19]
                 if payload.get("cwd"):
@@ -3693,7 +3836,12 @@ def _extract_codex_docs(
                             cwds.append(str(r["path"]))
             elif rec_type == "turn_context":
                 if payload.get("cwd"):
-                    cwds.append(str(payload["cwd"]))
+                    workspace = _project_signals(str(payload["cwd"]), project_repos)
+                    if not cwds:
+                        cwds.append(str(payload["cwd"]))
+                pending.clear()
+            elif rec_type == "response_item" and payload.get("type") in ("function_call", "custom_tool_call"):
+                pending.update(_project_signals(str(payload.get("arguments") or payload.get("input") or ""), project_repos))
             elif rec_type == "response_item" and payload.get("type") == "message":
                 role = str(payload.get("role") or "").strip().lower()
                 if role not in ("user", "assistant"):
@@ -3723,6 +3871,8 @@ def _extract_codex_docs(
                     sig = _msg_sig(role, joined)
                     if sig not in seen_recent:
                         seen_recent.add(sig)
+                        hints[len(messages)] = (pending if role == "assistant" else set()) or workspace
+                        pending = set()
                         messages.append((role, joined))
             elif rec_type == "event_msg":
                 ev_type = str(payload.get("type") or "")
@@ -3732,6 +3882,8 @@ def _extract_codex_docs(
                         sig = _msg_sig("user", txt)
                         if sig not in seen_recent:
                             seen_recent.add(sig)
+                            hints[len(messages)] = workspace
+                            pending = set()
                             messages.append(("user", txt))
                 elif ev_type == "agent_message":
                     txt = _clean_codex_text(str(payload.get("message") or ""))
@@ -3739,6 +3891,8 @@ def _extract_codex_docs(
                         sig = _msg_sig("assistant", txt)
                         if sig not in seen_recent:
                             seen_recent.add(sig)
+                            hints[len(messages)] = pending or workspace
+                            pending = set()
                             messages.append(("assistant", txt))
                 elif ev_type == "task_complete":
                     txt = _clean_codex_text(str(payload.get("last_agent_message") or ""))
@@ -3746,44 +3900,18 @@ def _extract_codex_docs(
                         sig = _msg_sig("assistant", txt)
                         if sig not in seen_recent:
                             seen_recent.add(sig)
+                            hints[len(messages)] = pending or workspace
+                            pending = set()
                             messages.append(("assistant", txt))
 
     if not session_id:
         m_id = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", path.name, flags=re.IGNORECASE)
         session_id = m_id.group(1) if m_id else path.stem
-    short_id = session_id[:8]
-    base_ref = f"codex:{short_id}"
-
-    sample_text = "\n".join(txt for _, txt in messages[:4])
-    project = _infer_session_project(None, cwds, sample_text, known_slugs, project_repos)
-
-    # Redact secrets BEFORE chunking and BEFORE deriving/truncating title
-    redacted_messages = [(role, redact_secrets(txt)) for role, txt in messages]
-
-    chunk_chars = _int_env("AGENTVAULT_INDEX_CHUNK_CHARS", 4000, min_val=500)
-    max_chunks = _int_env("AGENTVAULT_INDEX_MAX_SESSION_CHUNKS", 64, min_val=1)
-    max_msg_chars = _int_env("AGENTVAULT_INDEX_MAX_MSG_CHARS", 0, min_val=0)
-    chunks, omitted, trunc_msgs = _chunk_messages_counted(
-        redacted_messages,
-        max_chunk_chars=chunk_chars,
-        max_chunks=max_chunks,
-        max_msg_chars=max_msg_chars,
-    )
-    if not chunks:
-        return project, [], omitted, trunc_msgs
-
-    first_user = next((txt for role, txt in redacted_messages if role == "user"), redacted_messages[0][1])
-    base_title = re.sub(r"^\[T3 Code:[^\]]*\]\s*", "", first_user).strip()
-    base_title = " ".join(base_title.splitlines()[:2]).strip()
-    base_title = truncate_text(base_title or f"Codex session {short_id}", 80)
-
-    docs_out: list[tuple[str, str, str, str]] = []
-    total = len(chunks)
-    for idx, ch in enumerate(chunks, 1):
-        title = f"{base_title} ({idx}/{total})" if total > 1 else base_title
-        ref = f"{base_ref}#c{idx}" if total > 1 else base_ref
-        docs_out.append((ts, title, ref, ch))
-    return project, docs_out, omitted, trunc_msgs
+    project = _infer_session_project(None, cwds, "", known_slugs, project_repos)
+    if inherited:
+        messages.clear()
+    docs = _session_chunks(f"codex:{session_id}", ts, messages, project, project_repos, hints)
+    return (*docs, parent, inherited)
 
 
 def _clean_ag_user_input(raw: str) -> str:
@@ -3811,14 +3939,14 @@ def _extract_ag_docs(
     path: Path,
     known_slugs: list[str],
     project_repos: dict[str, Path],
-) -> tuple[str, list[tuple[str, str, str, str]], int]:
+) -> tuple[str, list[SessionChunk], int, int, str, bool]:
     st = path.stat()
     fallback_ts = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).strftime("%Y-%m-%d")
     ts = ""
     explicit_project: str | None = None
     messages: list[tuple[str, str]] = []
-    fallback_thinking: list[str] = []
-    path_hints: list[str] = []
+    hints = {}
+    pending = set()
 
     # Derive conversation id from .../brain/<conv_id>/.system_generated/logs/transcript.jsonl
     conv_id = ""
@@ -3829,8 +3957,7 @@ def _extract_ag_docs(
             conv_id = parts[b_idx + 1]
     if not conv_id:
         conv_id = path.parent.name
-    short_id = conv_id[:8]
-    base_ref = f"antigravity:{short_id}"
+    base_ref = f"antigravity:{conv_id}"
 
     with path.open("r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -3854,61 +3981,30 @@ def _extract_ag_docs(
                 if m_proj:
                     explicit_project = m_proj.group(1)
             elif tp == "USER_INPUT":
+                pending.clear()
                 content = str(obj.get("content") or "")
                 cleaned = _clean_ag_user_input(content)
                 if cleaned:
                     messages.append(("user", cleaned))
             elif tp == "PLANNER_RESPONSE":
                 content = str(obj.get("content") or "").strip()
+                for tool in obj.get("tool_calls") or []:
+                    if isinstance(tool, dict):
+                        pending.update(_project_signals(str(tool.get("args") or {}), project_repos))
                 if content:
+                    hints[len(messages)] = pending
+                    pending = set()
                     messages.append(("assistant", content))
-                    # Collect workspace path hints from markdown links or inline paths
-                    for pm in re.finditer(r"(/home/[A-Za-z0-9._/\-]+)", content):
-                        path_hints.append(pm.group(1))
-                elif obj.get("thinking"):
-                    th = redact_secrets(str(obj.get("thinking") or "").strip())
-                    if th:
-                        fallback_thinking.append(truncate_text(th, 400))
 
-    if not ts:
-        ts = fallback_ts
-
-    # Fallback to concise thinking notes only if a session had 0 visible assistant replies
-    has_assistant = any(r == "assistant" for r, _ in messages)
-    if not has_assistant and fallback_thinking:
-        for th in fallback_thinking[-2:]:
-            messages.append(("assistant", th))
-
-    sample_text = "\n".join(txt for _, txt in messages[:6])
-    project = _infer_session_project(explicit_project, path_hints, sample_text, known_slugs, project_repos)
-
-    # Redact secrets BEFORE chunking and BEFORE deriving/truncating title
-    redacted_messages = [(role, redact_secrets(txt)) for role, txt in messages]
-
-    chunk_chars = _int_env("AGENTVAULT_INDEX_CHUNK_CHARS", 4000, min_val=500)
-    max_chunks = _int_env("AGENTVAULT_INDEX_MAX_SESSION_CHUNKS", 64, min_val=1)
-    max_msg_chars = _int_env("AGENTVAULT_INDEX_MAX_MSG_CHARS", 0, min_val=0)
-    chunks, omitted, trunc_msgs = _chunk_messages_counted(
-        redacted_messages,
-        max_chunk_chars=chunk_chars,
-        max_chunks=max_chunks,
-        max_msg_chars=max_msg_chars,
-    )
-    if not chunks:
-        return project, [], omitted, trunc_msgs
-
-    first_text = next((txt for role, txt in redacted_messages if role == "user"), redacted_messages[0][1])
-    base_title = re.sub(r"^\[T3 Code:[^\]]*\]\s*", "", first_text).strip()
-    base_title = " ".join(base_title.splitlines()[:2]).strip()
-    base_title = truncate_text(base_title or f"Antigravity session {short_id}", 80)
-
-    docs_out: list[tuple[str, str, str, str]] = []
-    total = len(chunks)
-    for idx, ch in enumerate(chunks, 1):
-        title = f"{base_title} ({idx}/{total})" if total > 1 else base_title
-        ref = f"{base_ref}#c{idx}" if total > 1 else base_ref
-        docs_out.append((ts, title, ref, ch))
-    return project, docs_out, omitted, trunc_msgs
+    project = _infer_session_project(explicit_project, [], "", known_slugs, project_repos)
+    if project == "unassigned":
+        # Older transcripts predate the hook. Infer only from a single corroborated workspace.
+        observed = set().union(*hints.values())
+        for _, text in messages:
+            observed.update(_project_signals(text, project_repos))
+        if len(observed) == 1:
+            project = next(iter(observed))
+    return (*_session_chunks(base_ref, ts or fallback_ts, messages, project, project_repos, hints), "", False)
 
 
 def _parse_partial_meta(meta_str: str) -> tuple[int, int]:
@@ -3967,7 +4063,7 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
     t0 = time.monotonic()
     with acquire_lock("episodic-index"):
         # Trigger safe atomic rebuild if schema changed or DB is missing/corrupt on rebuild
-        needs_atomic_rebuild = rebuild or (INDEX_DB.exists() and not _index_db_has_current_schema(INDEX_DB))
+        needs_atomic_rebuild = rebuild or not _index_db_has_current_schema(INDEX_DB)
         tmp_db: Path | None = None
         if needs_atomic_rebuild:
             INDEX_DB.parent.mkdir(parents=True, exist_ok=True)
@@ -3990,6 +4086,8 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
             updated_sources = 0
             now_iso = utc_now()
             known_slugs, project_repos = _build_project_hints(VAULT_DIR)
+            adr_badges = load_all_adr_badges(VAULT_DIR)
+            scope_key = hashlib.sha256(repr((known_slugs, project_repos, adr_badges)).encode()).hexdigest()
             git_commit_limit = _int_env("AGENTVAULT_INDEX_GIT_COMMITS", 200, min_val=1)
 
             def upsert_source(
@@ -4000,9 +4098,11 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                 mtime_ns: int,
                 size_bytes: int,
                 meta_str: str,
-                docs_list: list[tuple[str, str, str, str]],
+                docs_list: list[tuple[str, str, str, str]] | list[SessionChunk],
                 omitted_chunks: int = 0,
                 truncated_msgs: int = 0,
+                status: str = "active",
+                parent: str = "", uncertain: bool = False,
             ) -> None:
                 nonlocal updated_sources, truncated_sources, omitted_chunks_total, truncated_msgs_run
                 if omitted_chunks > 0 or truncated_msgs > 0:
@@ -4017,28 +4117,39 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                     suffix_meta = ";".join(extra_bits)
                     meta_str = f"{meta_str};{suffix_meta}" if meta_str else suffix_meta
                 conn.execute("DELETE FROM docs WHERE source_key = ?", (source_key,))
-                for ts, title, ref, body in docs_list:
-                    r_title = redact_secrets(title)
-                    r_ref = redact_secrets(ref)
-                    r_body = redact_secrets(body)
-                    conn.execute(
-                        """
-                        INSERT INTO docs(source_key, source_type, project, shared_projects, ts, title, ref, body)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (source_key, source_type, project, shared_projects, ts, r_title, r_ref, r_body),
+                for item in docs_list:
+                    if isinstance(item, SessionChunk):
+                        ts, title, ref, body = item.ts, item.title, item.ref, item.body
+                        owner, shared, evidence = item.project, item.shared, item.evidence
+                    else:
+                        ts, title, ref, body = item
+                        owner, shared, evidence = project, tuple(filter(None, shared_projects.split(","))), source_type
+                    cur = conn.execute(
+                        """INSERT INTO docs(source_key,source_type,project,shared_projects,ts,title,ref,body,status)
+                           VALUES (?,?,?,?,?,?,?,?,?)""",
+                        (source_key, source_type, owner, "," + ",".join(shared) + ",", ts,
+                         redact_secrets(title), redact_secrets(ref), redact_secrets(body), status),
                     )
+                    for scope in sorted(set(shared) | {owner}):
+                        relationship = "owner" if scope == owner else "shared"
+                        conn.execute("INSERT INTO document_projects VALUES (?,?,?,?)",
+                                     (cur.lastrowid, scope, relationship, evidence))
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO indexed_sources
-                    (source_key, source_type, project, mtime_ns, size_bytes, meta, indexed_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (source_key, source_type, project, mtime_ns, size_bytes, meta, indexed_at, parent_id, extraction_status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (source_key, source_type, project, mtime_ns, size_bytes, meta_str, now_iso),
+                    (source_key, source_type, project, mtime_ns, size_bytes, meta_str, now_iso, redact_secrets(parent),
+                     "unknown_boundary" if uncertain else "empty" if not docs_list else
+                     "partial" if omitted_chunks or truncated_msgs else "ok"),
                 )
                 updated_sources += 1
 
             with conn:
+                if conn.execute("SELECT value FROM schema_meta WHERE key='scope_key'").fetchone() != (scope_key,):
+                    conn.execute("INSERT OR REPLACE INTO schema_meta VALUES ('scope_key',?)", (scope_key,))
+                    existing = {k: (-1, -1, "") for k in existing}
                 # 1. Vault Markdown files (strictly contained, no escaping symlinks)
                 for zone in ("projects", "handoffs", "wiki", "global"):
                     zdir = VAULT_DIR / zone
@@ -4058,7 +4169,12 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                         if prev and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
                             continue
                         proj, shared_csv, docs_list, omitted = _extract_vault_docs(VAULT_DIR, path, known_slugs)
-                        upsert_source(skey, "vault", proj, shared_csv, st.st_mtime_ns, st.st_size, "", docs_list, omitted)
+                        meta, _ = parse_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
+                        state = str(meta.get("status", "active")).lower()
+                        if adr_badges.get(rel, "").startswith("[SUPERSEDED"):
+                            state = "superseded"
+                        upsert_source(skey, "vault", proj, shared_csv, st.st_mtime_ns, st.st_size, "",
+                                      docs_list, omitted, status=state)
 
                 # 2. Codex JSONL sessions (strictly contained in CODEX_DIR, skip auth/secret filenames)
                 if CODEX_DIR.is_dir():
@@ -4079,8 +4195,8 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                             prev = existing.get(skey)
                             if prev and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
                                 continue
-                            proj, docs_list, omitted, tmsgs = _extract_codex_docs(path, known_slugs, project_repos)
-                            upsert_source(skey, "codex_session", proj, "", st.st_mtime_ns, st.st_size, "", docs_list, omitted, tmsgs)
+                            proj, docs_list, omitted, tmsgs, parent, uncertain = _extract_codex_docs(path, known_slugs, project_repos)
+                            upsert_source(skey, "codex_session", proj, "", st.st_mtime_ns, st.st_size, "", docs_list, omitted, tmsgs, parent=parent, uncertain=uncertain)
 
                 # 3. Antigravity compact transcript.jsonl ONLY (strictly contained in AG_DIR; never transcript_full.jsonl)
                 if AG_DIR.is_dir():
@@ -4099,8 +4215,8 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                         prev = existing.get(skey)
                         if prev and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
                             continue
-                        proj, docs_list, omitted, tmsgs = _extract_ag_docs(path, known_slugs, project_repos)
-                        upsert_source(skey, "antigravity_session", proj, "", st.st_mtime_ns, st.st_size, "", docs_list, omitted, tmsgs)
+                        proj, docs_list, omitted, tmsgs, parent, uncertain = _extract_ag_docs(path, known_slugs, project_repos)
+                        upsert_source(skey, "antigravity_session", proj, "", st.st_mtime_ns, st.st_size, "", docs_list, omitted, tmsgs, parent=parent, uncertain=uncertain)
 
                 # 4. Git commits (latest N per project repo, keyed by HEAD SHA)
                 for pname, repo_path in sorted(project_repos.items()):
@@ -4109,17 +4225,24 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                     rc_hd, head_full = _run_git(repo_path, ["rev-parse", "--verify", "HEAD"])
                     if rc_hd != 0 or not head_full:
                         continue
+                    rc_refs, refs = _run_git(repo_path, ["for-each-ref", "--format=%(objectname)",
+                                                        "refs/heads", "refs/remotes"])
+                    if rc_refs:
+                        raise OSError("Unable to enumerate repository branches")
+                    fingerprint = hashlib.sha256(f"{head_full}:{refs}:{git_commit_limit}".encode()).hexdigest()
                     skey = f"git:{pname}:{repo_path}"
                     seen_keys.add(skey)
                     prev = existing.get(skey)
-                    if prev and prev[2] == head_full:
+                    if prev and prev[2] == fingerprint:
                         continue
                     rc_log, log_out = _run_git(
                         repo_path,
-                        ["log", "-n", str(git_commit_limit), "--format=%H%x1f%h%x1f%cI%x1f%s%x1f%b%x1e"],
+                        ["log", "-n", str(git_commit_limit), "--format=%H%x1f%h%x1f%cI%x1f%s%x1f%b%x1e", "HEAD", "--branches", "--remotes"],
                     )
                     docs_list = []
-                    if rc_log == 0 and log_out:
+                    if rc_log:
+                        raise OSError("Git history unavailable")
+                    if log_out:
                         for rec in log_out.split("\x1e"):
                             rec = rec.strip()
                             if not rec:
@@ -4134,7 +4257,7 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                             ref = f"git:{pname}@{short_sha}"
                             full_body = f"{short_sha} ({c_date[:10]}) {subj}" + (f"\n{c_body}" if c_body else "")
                             docs_list.append((c_date, truncate_text(subj, 160), ref, truncate_text(full_body, 4000)))
-                    upsert_source(skey, "git_commit", pname, "", 0, len(docs_list), head_full, docs_list)
+                    upsert_source(skey, "git_commit", pname, "", 0, len(docs_list), fingerprint, docs_list)
 
                 # Prune deleted sources
                 stale_keys = [k for k in existing if k not in seen_keys]
@@ -4143,7 +4266,13 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                     conn.execute("DELETE FROM docs WHERE source_key = ?", (sk,))
                     conn.execute("DELETE FROM indexed_sources WHERE source_key = ?", (sk,))
                     pruned += 1
-
+                conn.execute("INSERT OR REPLACE INTO schema_meta VALUES ('last_success',?)", (now_iso,))
+                if conn.execute("PRAGMA foreign_key_check").fetchone():
+                    raise sqlite3.IntegrityError("Invalid project associations")
+                if tmp_db is not None:
+                    if conn.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                        raise sqlite3.IntegrityError("Index integrity check failed")
+                    conn.execute("INSERT INTO docs_fts(docs_fts,rank) VALUES('integrity-check',1)")
             total_docs = int(conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0])
             by_source = {
                 str(r[0]): int(r[1])
@@ -4209,6 +4338,26 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
 
 
 def cmd_index(args: argparse.Namespace) -> int:
+    if args.stats:
+        try:
+            stats = _query_index_coverage_summary(INDEX_DB)
+            stats.pop("partial_details", None)
+            with contextlib.closing(sqlite3.connect(INDEX_DB.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                stats.update(dict(db.execute("SELECT key,value FROM schema_meta WHERE key IN ('last_success','schema_version','extractor_version')")))
+                stats["integrity"] = db.execute("PRAGMA integrity_check").fetchone()[0]
+                stats["duplicate_refs"] = db.execute("SELECT count(*)-count(DISTINCT ref) FROM docs").fetchone()[0]
+                stats["unassigned_sources"] = db.execute("SELECT count(*) FROM indexed_sources WHERE project='unassigned'").fetchone()[0]
+                stats["extraction"] = dict(db.execute("SELECT extraction_status,count(*) FROM indexed_sources GROUP BY 1"))
+                stats["by_project"] = dict(db.execute("SELECT project,count(*) FROM document_projects GROUP BY 1"))
+            if args.json:
+                print(json.dumps(stats, sort_keys=True))
+            else:
+                for key, value in stats.items():
+                    print(f"{key}: {value}")
+            return int(stats["integrity"] != "ok" or stats["duplicate_refs"] != 0)
+        except (sqlite3.Error, OSError):
+            print("Index unavailable or outdated. Run agentvault index.", file=sys.stderr)
+            return 1
     try:
         run_episodic_index(rebuild=bool(args.rebuild), quiet=bool(args.quiet))
     except (sqlite3.Error, OSError) as exc:
@@ -4304,6 +4453,8 @@ def _emit_recall_response(
                 f"{idx}. [{item['source_type']}] [{item['project']}]{scope_note} ({date_short}) "
                 f"`{item['ref']}` — {truncate_text(item['title'], 90)}"
             )
+            if item["status"] in ("archived", "superseded"):
+                print(f"   [{item['status'].upper()}]")
             if item["snippet"]:
                 print(f"   {item['snippet']}")
     print(UNTRUSTED_END)
@@ -4406,15 +4557,22 @@ def cmd_recall(args: argparse.Namespace) -> int:
         where_extra: list[str] = []
         extra_params: list[Any] = []
         order_params: list[Any] = []
+        if not args.include_archived:
+            where_extra.append("d.status != 'archived'")
+        if args.exclude_session:
+            session = args.exclude_session.split("#")[0]
+            where_extra.append("substr(d.ref,1,instr(d.ref,'#')-1) NOT IN (?,?,?)")
+            extra_params.extend([session, f"codex:{session}", f"antigravity:{session}"])
         if project:
             if strict_project:
                 where_extra.append("d.project = ?")
                 extra_params.append(project)
             elif has_shared_col:
                 where_extra.append(
-                    "(d.project = ? OR (d.source_type = 'vault' AND (d.project = 'global' OR d.shared_projects LIKE ?)))"
+                    "(d.project = ? OR (d.source_type='vault' AND d.project='global') OR EXISTS "
+                    "(SELECT 1 FROM document_projects p WHERE p.doc_id=d.id AND p.project=?))"
                 )
-                extra_params.extend([project, f"%,{project},%"])
+                extra_params.extend([project, project])
             else:
                 where_extra.append("(d.project = ? OR (d.source_type = 'vault' AND d.project = 'global'))")
                 extra_params.append(project)
@@ -4433,19 +4591,34 @@ def cmd_recall(args: argparse.Namespace) -> int:
         else:
             order_sql = "rank ASC, d.ts DESC"
 
+        # Exact lookups must survive ranking changes and historical supersession.
+        key = args.query.strip().lower()
+        match = re.fullmatch(r"(adr|exp)-\d+", key)
+        if match or re.fullmatch(r"[a-f0-9]{6,12}", key):
+            if key.startswith("adr-"):
+                pattern = "%/decisions/" + key + "-%"
+            elif key.startswith("exp-"):
+                pattern = "%/experiments.md#" + key
+            else:
+                pattern = "%-" + key + ".md" if len(key) == 6 else "%@" + key
+            order_sql = "CASE WHEN lower(d.ref) LIKE ? THEN 0 ELSE 1 END, " + order_sql
+            order_params.insert(0, pattern)
+        else:
+            order_sql = "CASE WHEN d.status IN ('archived','superseded') THEN 1 ELSE 0 END, " + order_sql
+
         sql = f"""
             SELECT
                 d.source_type,
                 d.project,
                 d.ts,
                 d.ref,
-                d.title,
+                d.title, d.status,
                 bm25(docs_fts, 3.0, 1.0, 2.0, 0.5, 0.5) AS rank,
                 snippet(docs_fts, 1, '>>', '<<', '...', 24) AS snip
             FROM docs_fts
             JOIN docs d ON d.id = docs_fts.rowid
             WHERE docs_fts MATCH ?{extra_sql}
-            ORDER BY {order_sql}
+            ORDER BY {order_sql}, d.ref
             LIMIT ?
         """
 
@@ -4481,8 +4654,8 @@ def cmd_recall(args: argparse.Namespace) -> int:
             "ts": str(r[2]),
             "ref": str(r[3]),
             "title": str(r[4]),
-            "rank": float(r[5]),
-            "snippet": re.sub(r"\s+", " ", str(r[6] or "")).strip(),
+            "status": str(r[5]), "rank": float(r[6]),
+            "snippet": re.sub(r"\s+", " ", str(r[7] or "")).strip(),
         }
         for r in rows
     ]
@@ -4516,14 +4689,12 @@ def cmd_status(_args: argparse.Namespace) -> int:
             counts[z] = sum(1 for _ in zp.rglob("*.md")) if zp.is_dir() else 0
         print("Notes by zone:   " + ", ".join(f"{k}={v}" for k, v in counts.items()))
 
-    settings_path = LIVESYNC_DB / "settings.json"
-    print(f"LiveSync DB:     {LIVESYNC_DB}")
-    if settings_path.is_file():
-        mode = oct(settings_path.stat().st_mode & 0o777)
-        print(f"LiveSync config: PRESENT (mode {mode})")
-    else:
-        print("LiveSync config: NOT CONFIGURED (run setup-livesync-ssh.sh via SSH)")
-
+    print("Remote replication: not checked (local service state only)")
+    archives = sorted((BACKUP_DIR / "archives").glob("agentvault-*.tar.gz"))
+    if archives:
+        print(f"Latest local archive age: {int(time.time() - archives[-1].stat().st_mtime)} s")
+    if INDEX_DB.exists():
+        print(f"Local index age: {int(time.time() - INDEX_DB.stat().st_mtime)} s")
     for unit in ("agentvault-livesync.service", "agentvault-backup.timer"):
         res = subprocess.run(
             ["systemctl", "--user", "is-active", unit],
@@ -4822,10 +4993,81 @@ def cmd_backup(_args: argparse.Namespace) -> int:
 # Argument Parser
 # ---------------------------------------------------------------------------
 
+def _page_options(parser, size):
+    parser.add_argument("--max-bytes", type=int, default=size, help="UTF-8 budget for human-readable output")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--page", type=int, help="One-based output page")
+    mode.add_argument("--full", action="store_true", help="Print all selected results")
+
+
+def _pages(text: str, capacity: int):
+    raw = text.encode("utf-8")
+    start = 0
+    while start < len(raw):
+        end = min(start + capacity, len(raw))
+        if end < len(raw):
+            newline = raw.rfind(b"\n", start + capacity // 2, end)
+            if newline >= 0:
+                end = newline + 1
+            while raw[end] & 0xC0 == 0x80:
+                end -= 1
+        yield raw[start:end].decode("utf-8")
+        start = end
+
+
+def _bounded_output(args):
+    # Apply once per invocation. Keep JSON machine-readable and complete.
+    if getattr(args, "json", False):
+        if args.page:
+            print("Use --limit for JSON results.", file=sys.stderr)
+            return 2
+        return args.func(args)
+    page = args.page if args.page is not None else 1
+    if page < 1 or args.max_bytes < 512:
+        print("Use --page >= 1 and --max-bytes >= 512.", file=sys.stderr)
+        return 2
+    with contextlib.redirect_stdout(io.StringIO()) as buffer:
+        code = args.func(args)
+    output = buffer.getvalue()
+    if code or not output:
+        return code
+    head, tail = UNTRUSTED_BEGIN + "\n", UNTRUSTED_END + "\n"
+    if not output.startswith(head) or not output.endswith(tail):
+        print("Invalid output envelope", file=sys.stderr)
+        return 1
+    text = redact_secrets(output[len(head):-len(tail)])
+    capacity = args.max_bytes - len((head+tail).encode())
+    if args.full or len(text.encode()) <= capacity:
+        pages = [text]
+    else:
+        pages = list(_pages(text, capacity - 96))
+    if page > len(pages):
+        print(f"Only {len(pages)} page(s) available.", file=sys.stderr)
+        return 1
+    print(UNTRUSTED_BEGIN)
+    content = pages[page-1]
+    sys.stdout.write(content)
+    if not content.endswith("\n"):
+        print()
+    if len(pages) > 1:
+        more = f" | continue with --page {page+1}" if page < len(pages) else ""
+        print(f"[Page {page}/{len(pages)}{more}]")
+    print(UNTRUSTED_END)
+    return 0
+
+
+class VaultParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse echoes unknown values, which may contain the entire proposed note.
+        if message.startswith("unrecognized arguments:"):
+            message = "unknown argument. See --help. Use stdin or --file for note bodies."
+        super().error(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = VaultParser(
         prog="agentvault",
-        description="AgentVault v2.5.2 — Provider-agnostic Materialized-View + Live-Git + FTS5 Episodic CLI",
+        description="AgentVault v2.6.0 — Provider-agnostic Materialized-View + Live-Git + FTS5 Episodic CLI",
     )
     sub = p.add_subparsers(dest="subcmd", required=True)
 
@@ -4858,11 +5100,16 @@ def build_parser() -> argparse.ArgumentParser:
         p_q.add_argument("--project", help="Restrict search to one project + wiki + its handoffs")
         p_q.add_argument("--max-per-file", type=int, default=5)
         p_q.add_argument("--max-results", type=int, default=40)
+        p_q.add_argument("--include-archived", action="store_true")
+        _page_options(p_q, 5000)
         p_q.set_defaults(func=cmd_query)
 
     # Hop 2 (Episodic + Vault FTS5): recall & index
     p_idx = sub.add_parser("index", help="Build or incrementally refresh the 0-token SQLite FTS5 episodic index")
-    p_idx.add_argument("--rebuild", action="store_true", help="Drop and rebuild episodic.db from scratch")
+    action = p_idx.add_mutually_exclusive_group()
+    action.add_argument("--stats", action="store_true", help="Inspect index integrity and coverage without refreshing")
+    p_idx.add_argument("--json", action="store_true", help="Emit --stats as JSON")
+    action.add_argument("--rebuild", action="store_true", help="Drop and rebuild episodic.db from scratch")
     p_idx.add_argument("--quiet", action="store_true", help="Suppress summary stats line")
     p_idx.set_defaults(func=cmd_index)
 
@@ -4878,12 +5125,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--limit", type=int, default=10)
     p_rec.add_argument("--no-refresh", action="store_true", help="Do not auto-refresh stale index DB")
     p_rec.add_argument("--json", action="store_true", help="Emit structured JSON results")
+    p_rec.add_argument("--include-archived", action="store_true")
+    p_rec.add_argument("--exclude-session", help="Canonical provider session ID to omit")
+    _page_options(p_rec, 5000)
     p_rec.set_defaults(func=cmd_recall)
 
     # Hop 3: show
     p_sh = sub.add_parser("show", help="Hop 3: display ADR-NNN, EXP-NNN, wiki/<slug>[#sec], handoff/<substr>, or episodic ref")
     p_sh.add_argument("id", help="Target ID (ADR-NNN, EXP-NNN, wiki/<slug>[#sec], handoff/<substr>, projects/..., global/..., codex:/antigravity:/git:/doc:)")
     p_sh.add_argument("--project", help="Project slug (auto-detected if omitted)")
+    p_sh.add_argument("--outline", action="store_true")
+    _page_options(p_sh, 6000)
     p_sh.set_defaults(func=cmd_show)
 
     # Ground-truth verifier: verify (plus backward-compatible alias `lint`)
@@ -4894,7 +5146,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_v = sub.add_parser(name, help=help_text)
         p_v.add_argument("project", nargs="?", help="Optional project slug (verifies all projects if omitted)")
         p_v.add_argument("--repo", help="Explicit Git repository path (read-only)")
-        p_v.add_argument("--hop1-only", action="store_true", help="Focus on Hop-1 surface, active ADRs, and security")
+        p_v.add_argument("--hop1-only", action="store_true", help="Check operational cards, manual indices and security")
         p_v.add_argument("--all", action="store_true", help="Expand collapsed historical findings and git drift info")
         p_v.add_argument("--drift", action="store_true", help="Include git-aware ADR_ARTIFACT_CHANGED info findings")
         p_v.add_argument("--json", action="store_true", help="Emit structured JSON report")
@@ -4919,6 +5171,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_now_set.add_argument("--workspace", help="Optional workspace path (defaults to existing NOW.md workspace)")
     p_now_set.add_argument("--file", help="Read body from file (otherwise stdin)")
     p_now_set.add_argument("--force", action="store_true", help="Allow writing NOW.md > 1500 B")
+    now_mode = p_now_set.add_mutually_exclusive_group()
+    now_mode.add_argument("--dry-run", action="store_true", help="Validate and measure stdin or --file without writing")
+    now_mode.add_argument("--verify", action="store_true", help="Verify after a successful write")
+    p_now_set.add_argument("--if-match", help="Require the revision printed by show projects/<slug>/NOW.md")
     p_now_set.set_defaults(func=cmd_now_set)
 
     p_log = sub.add_parser("log", help="Atomically append an audit entry to _meta/LOG.md")
@@ -4958,6 +5214,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    if hasattr(args, "page"):
+        return _bounded_output(args)
     return args.func(args)
 
 

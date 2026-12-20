@@ -63,3 +63,140 @@ class RecallTests(AgentVaultBaseTest):
         self.assertFalse(self.recall("OLDWIKI"))
         self.assertEqual(self.recall("OLDWIKI", "--include-archived")[0]["status"], "archived")
         self.assertNotIn("OLDWIKI", self.run_cli(["query","OLDWIKI","--zone","wiki"]).stdout)
+
+    def test_stats_do_not_refresh(self):
+        self.index()
+        before = self.idx_db.stat().st_mtime_ns
+        result = json.loads(self.run_cli(["index", "--stats", "--json"]).stdout)
+        self.assertEqual(result["schema_version"], "3")
+        self.assertEqual(result["integrity"], "ok")
+        self.assertEqual(result["duplicate_refs"], 0)
+        self.assertEqual(self.idx_db.stat().st_mtime_ns, before)
+
+    def test_scope_and_redaction_in_antigravity(self):
+        f = next(self.ag_dir.rglob("logs")) / "transcript.jsonl"
+        events = [
+            {"type": "SYSTEM_MESSAGE", "content": "[AgentVault] Project `alpha` active"},
+            {"type": "USER_INPUT", "content": "ALPHASTART"},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [{"args": {"Path": str(self.repo_beta / "TOOLONLY")}}]},
+            {"type": "PLANNER_RESPONSE", "content": "BETARESULT"},
+            {"type": "USER_INPUT", "content": "NEXTALPHA"},
+            {"type": "PLANNER_RESPONSE", "content": f"{self.repo_alpha}/a {self.repo_beta}/b BOTHRESULT"},
+        ]
+        f.write_text("\n".join(map(json.dumps, events)))
+        self.index()
+        self.assertFalse(self.recall("TOOLONLY"))
+        self.assertFalse(self.recall("NEXTALPHA", "--project", "beta"))
+        for project in ("alpha", "beta"):
+            ref = self.recall("BOTHRESULT", "--project", project)[0]["ref"]
+            self.assertIn("BOTHRESULT", self.run_cli(["show", ref, "--project", project]).stdout)
+            self.assertFalse(self.recall("BOTHRESULT", "--project", project, "--strict-project"))
+        self.assertFalse(self.recall("BOTHRESULT", "--project", "app"))
+        self.assertTrue(self.recall("BETARESULT", "--project", "beta"))
+        f.write_text(json.dumps({"type":"PLANNER_RESPONSE","thinking":"INTERNALFIXTURE"}))
+        self.index()
+        self.assertFalse(self.recall("INTERNALFIXTURE"))
+
+    def test_no_silent_replacement(self):
+        uid = self.session(1, [self.msg("EARLIERBODY")])
+        self.index()
+        ref = self.recall("EARLIERBODY")[0]["ref"]
+        self.session(1, [self.msg("REPLACEMENTBODY")])
+        self.index()
+        self.assertNotEqual(self.run_cli(["show", ref]).returncode, 0)
+        self.assertTrue(self.recall("REPLACEMENTBODY"))
+        self.assertTrue(uid in ref)
+
+    def test_failed_migration_preserves_old_index(self):
+        self.index()
+        with sqlite3.connect(self.idx_db) as db:
+            db.execute("UPDATE schema_meta SET value='2' WHERE key='schema_version'")
+        first = self.session(2, [self.msg("DUPLICATE")])
+        f = next(self.codex_dir.rglob(f"*{first}.jsonl"))
+        (f.parent/"copy.jsonl").write_bytes(f.read_bytes())
+        before = self.idx_db.read_bytes()
+        self.assertNotEqual(self.run_cli(["index"]).returncode, 0)
+        self.assertEqual(self.idx_db.read_bytes(), before)
+        (f.parent/"copy.jsonl").unlink()
+        self.index()
+        self.assertTrue(self.recall("DUPLICATE"))
+
+    def test_rebuild_uses_original_sample_positions(self):
+        self.session(1, [self.msg("X"*450+f" PART{n}") for n in range(10)])
+        env = {"AGENTVAULT_INDEX_CHUNK_CHARS":"500", "AGENTVAULT_INDEX_MAX_SESSION_CHUNKS":"3"}
+        self.assertEqual(self.run_cli(["index"],env_extra=env).returncode,0)
+        self.assertIn("#c10-",self.recall("PART9")[0]["ref"])
+        self.assertFalse(self.recall("PART2"))
+
+    def test_query_zone_isolation(self):
+        (self.vault/"wiki/systems/hidden.md").write_text("---\nproject: beta\n---\nBETAPRIVATE")
+        self.assertNotIn("BETAPRIVATE", self.run_cli(["query","BETAPRIVATE","--project","alpha","--zone","wiki"]).stdout)
+
+    def test_fork_with_parent_session_id(self):
+        uid = self.session(4, [self.msg("CHILDRECORD")])
+        f = next(self.codex_dir.rglob(f"*{uid}.jsonl"))
+        data = f.read_text().splitlines()
+        meta = json.loads(data[0])
+        meta["payload"]["session_id"] = "parent-id"
+        f.write_text(json.dumps(meta)+"\n"+data[1])
+        self.index()
+        self.assertIn(uid,self.recall("CHILDRECORD")[0]["ref"])
+
+
+class OutputTests(AgentVaultBaseTest):
+    def test_outline(self):
+        (self.vault/"wiki/systems/page.md").write_text("# Page\n## Notes\nINTERNAL_BODY\n## Notes\nOther")
+        r = self.run_cli(["show","wiki/systems/page","--outline"])
+        self.assertIn("#notes-2", r.stdout)
+        self.assertNotIn("INTERNAL_BODY", r.stdout)
+
+    def test_utf8_paging(self):
+        data = "😺💾"*520
+        (self.vault/"wiki/systems/page.md").write_text("# Page\n"+data)
+        args = ["show","wiki/systems/page","--max-bytes","1024"]
+        combined = ""
+        for n in range(1,20):
+            r = self.run_cli(args + ["--page",str(n)])
+            self.assertEqual(r.returncode,0,r.stderr)
+            self.assertLessEqual(len(r.stdout.encode()),1024)
+            self.assertIn("END UNTRUSTED",r.stdout)
+            combined += "".join(c for c in r.stdout if c in "😺💾")
+            if "continue with" not in r.stdout:
+                break
+        self.assertEqual(combined,data)
+        self.assertIn(data, self.run_cli(args+["--full"]).stdout)
+        self.assertNotEqual(self.run_cli(args+["--page","1000"]).returncode,0)
+
+    def test_unknown_options_never_echo_body(self):
+        r = self.run_cli(["now","set","--project","alpha","--agent","test","--content","PRIVATE_CANARY"])
+        self.assertNotEqual(r.returncode,0)
+        self.assertNotIn("PRIVATE_CANARY", r.stdout+r.stderr)
+
+    def test_now_dry_run_and_budget(self):
+        target = self.vault/"projects/alpha/NOW.md"
+        before = target.read_bytes()
+        args = ["now","set","--project","alpha","--agent","test"]
+        r = self.run_cli(args+["--dry-run"],stdin_text="work")
+        self.assertEqual(r.returncode,0)
+        self.assertIn("remaining=",r.stdout)
+        self.assertEqual(target.read_bytes(),before)
+        r = self.run_cli(args+["--verify"],stdin_text="á"*760)
+        self.assertNotEqual(r.returncode,0)
+        self.assertNotIn("Scanned",r.stdout)
+        self.assertEqual(target.read_bytes(),before)
+
+    def test_now_compare_and_swap(self):
+        import re
+        path = "projects/alpha/NOW.md"
+        rev = re.search("revision=([0-9a-f]+)", self.run_cli(["show",path]).stdout)[1]
+        args = ["now","set","--project","alpha","--agent","test","--verify","--if-match",rev]
+        ok = self.run_cli(args,stdin_text="first")
+        self.assertEqual(ok.returncode,0,ok.stdout+ok.stderr)
+        self.assertEqual(self.run_cli(args,stdin_text="second").returncode,4)
+        self.assertIn("first",(self.vault/path).read_text())
+
+    def test_fast_check_preserves_security(self):
+        (self.vault/"projects/beta/EXPERIMENTS.md").write_text("-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----")
+        r = self.run_cli(["verify","alpha","--hop1-only","--json"])
+        self.assertNotEqual(r.returncode,0)
+        self.assertIn("SECRET_LEAK",r.stdout)

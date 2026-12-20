@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducible verification suite for AgentVault v2.5.2.
+# Reproducible verification suite for AgentVault v2.6.0.
 # Conceptually separated into three selectable tiers:
 #   --unit         Deterministic software tests (portable, temp-only, zero personal-env dependency)
 #   --integration  Local LiveSync CLI + PouchDB + sandbox CLI/backup integration tests
@@ -216,7 +216,7 @@ git -C "$SB_PROJ_REPO" remote add origin "$SB_ORIGIN"
 git -C "$SB_PROJ_REPO" push -q -u origin main
 
 if AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_LOCKS_DIR="$SB_LOCKS" \
-    "$HOME/.local/bin/agentvault" init-project demo-v2 --workspace "$SB_PROJ_REPO" --goal "Verify v2 scaffold" >/dev/null \
+    "$REPO_DIR/bin/agentvault" init-project demo-v2 --workspace "$SB_PROJ_REPO" --goal "Verify v2 scaffold" >/dev/null \
    && [ -f "$SB_VAULT/projects/demo-v2/INVARIANTS.md" ] \
    && [ -f "$SB_VAULT/projects/demo-v2/NOW.md" ] \
    && [ -f "$SB_VAULT/projects/demo-v2/EXPERIMENTS.md" ] \
@@ -225,7 +225,7 @@ if AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_LOCKS_DIR="$SB_LOCKS" \
    && [ ! -e "$SB_VAULT/projects/demo-v2/TASKS.md" ] \
    && [ ! -e "$SB_VAULT/projects/demo-v2/DECISIONS.md" ] \
    && grep -q "projects/demo-v2/NOW" "$SB_VAULT/_meta/INDEX.md" \
-   && AGENTVAULT_DIR="$SB_VAULT" "$HOME/.local/bin/agentvault" verify demo-v2 --strict >/dev/null; then
+   && AGENTVAULT_DIR="$SB_VAULT" "$REPO_DIR/bin/agentvault" verify demo-v2 --strict >/dev/null; then
     ok "agentvault init-project created v2 native layout (no STATE/TASKS/DECISIONS) and passed verify --strict"
 else
     fail "agentvault init-project v2 layout check failed"
@@ -307,8 +307,8 @@ created_at: 2026-12-04
 Clean milestone handoff.
 EOF
 
-SB_Q_SUP="$(AGENTVAULT_DIR="$SB_VAULT" "$HOME/.local/bin/agentvault" query "SUPERSESSION_TOKEN_DEMO" --project demo-v2)"
-SB_SH_SUP="$(AGENTVAULT_DIR="$SB_VAULT" "$HOME/.local/bin/agentvault" show ADR-002 --project demo-v2)"
+SB_Q_SUP="$(AGENTVAULT_DIR="$SB_VAULT" "$REPO_DIR/bin/agentvault" query "SUPERSESSION_TOKEN_DEMO" --project demo-v2)"
+SB_SH_SUP="$(AGENTVAULT_DIR="$SB_VAULT" "$REPO_DIR/bin/agentvault" show ADR-002 --project demo-v2)"
 if [[ "$SB_Q_SUP" == *"[ACTIVE]"* && "$SB_Q_SUP" == *"[SUPERSEDED by ADR-010]"* && "$SB_SH_SUP" == *"[SUPERSEDED by ADR-010]"* ]]; then
     ok "agentvault query/show derived [ACTIVE] and [SUPERSEDED by ADR-010] badges from supersedes DAG"
 else
@@ -323,7 +323,7 @@ status: active
 ---
 obsidian://setuplivesync?settings=ABCDEFGHIJKLMNOPQRSTUVWX123456
 EOF
-if AGENTVAULT_DIR="$SB_VAULT" "$HOME/.local/bin/agentvault" verify demo-v2 >/dev/null 2>&1; then
+if AGENTVAULT_DIR="$SB_VAULT" "$REPO_DIR/bin/agentvault" verify demo-v2 >/dev/null 2>&1; then
     fail "agentvault verify failed to reject injected Setup URI secret leak"
 else
     ok "agentvault verify caught injected Setup URI secret leak (exit 1)"
@@ -340,9 +340,9 @@ git -C "$SB_PROJ_REPO" checkout -q main
 git -C "$SB_PROJ_REPO" branch -q -D temp-dangling
 
 printf '\n- Dangling test ref `%s` and ephemeral `/tmp/fake-verify-artifact.log`\n' "$DANGLING_SHA" >> "$SB_VAULT/projects/demo-v2/NOW.md"
-NEG_JSON="$(AGENTVAULT_DIR="$SB_VAULT" "$HOME/.local/bin/agentvault" verify demo-v2 --json)"
+NEG_JSON="$(AGENTVAULT_DIR="$SB_VAULT" "$REPO_DIR/bin/agentvault" verify demo-v2 --json)"
 if printf '%s' "$NEG_JSON" | jq -e '(.counts_by_code.DANGLING_GIT_SHA // 0) >= 1 and (.counts_by_code.EPHEMERAL_TMP_PATH // 0) >= 1' >/dev/null \
-   && ! AGENTVAULT_DIR="$SB_VAULT" "$HOME/.local/bin/agentvault" verify demo-v2 --strict >/dev/null 2>&1; then
+   && ! AGENTVAULT_DIR="$SB_VAULT" "$REPO_DIR/bin/agentvault" verify demo-v2 --strict >/dev/null 2>&1; then
     ok "agentvault verify caught injected DANGLING_GIT_SHA and EPHEMERAL_TMP_PATH (and --strict exited non-zero)"
 else
     fail "agentvault verify failed to catch injected dangling SHA or /tmp/ path"
@@ -434,17 +434,17 @@ open(p, "w", encoding="utf-8").write(body)
 PY
 printf '\n- [[wiki/systems/demo-global-tool]]\n- [[wiki/systems/demo-v2-archived]]\n- [[wiki/playbooks/2026-12-01-demo-v2-pb1]]\n- [[wiki/playbooks/2026-12-02-demo-v2-pb2]]\n- [[wiki/playbooks/2026-12-03-demo-v2-pb3]]\n- [[wiki/playbooks/2026-12-04-demo-v2-case-study]]\n' >> "$SB_VAULT/wiki/INDEX.md"
 
-V25_JSON="$(AGENTVAULT_DIR="$SB_VAULT" "$HOME/.local/bin/agentvault" verify demo-v2 --json)"
-V25_DEF="$(AGENTVAULT_DIR="$SB_VAULT" "$HOME/.local/bin/agentvault" verify demo-v2)"
-V25_ALL="$(AGENTVAULT_DIR="$SB_VAULT" "$HOME/.local/bin/agentvault" verify demo-v2 --all)"
-V25_DRIFT="$(AGENTVAULT_DIR="$SB_VAULT" "$HOME/.local/bin/agentvault" verify demo-v2 --drift)"
-V25_HOP1="$(AGENTVAULT_DIR="$SB_VAULT" "$HOME/.local/bin/agentvault" verify demo-v2 --hop1-only)"
-V25_SOFT_JSON="$(AGENTVAULT_DIR="$SB_VAULT" "$HOME/.local/bin/agentvault" verify demo-v2 --hop1-only --max-brief-bytes 500 --json)"
-V25_BR="$(AGENTVAULT_DIR="$SB_VAULT" "$HOME/.local/bin/agentvault" brief demo-v2)"
+V25_JSON="$(AGENTVAULT_DIR="$SB_VAULT" "$REPO_DIR/bin/agentvault" verify demo-v2 --json)"
+V25_DEF="$(AGENTVAULT_DIR="$SB_VAULT" "$REPO_DIR/bin/agentvault" verify demo-v2)"
+V25_ALL="$(AGENTVAULT_DIR="$SB_VAULT" "$REPO_DIR/bin/agentvault" verify demo-v2 --all)"
+V25_DRIFT="$(AGENTVAULT_DIR="$SB_VAULT" "$REPO_DIR/bin/agentvault" verify demo-v2 --drift)"
+V25_HOP1="$(AGENTVAULT_DIR="$SB_VAULT" "$REPO_DIR/bin/agentvault" verify demo-v2 --hop1-only)"
+V25_SOFT_JSON="$(AGENTVAULT_DIR="$SB_VAULT" "$REPO_DIR/bin/agentvault" verify demo-v2 --hop1-only --max-brief-bytes 500 --json)"
+V25_BR="$(AGENTVAULT_DIR="$SB_VAULT" "$REPO_DIR/bin/agentvault" brief demo-v2)"
 V25_BR_BYTES="$(printf '%s' "$V25_BR" | wc -c)"
 V25_TIGHT_CAP=$(( V25_BR_BYTES - 550 ))
-V25_BR_TIGHT="$(AGENTVAULT_DIR="$SB_VAULT" "$HOME/.local/bin/agentvault" brief demo-v2 --max-bytes "$V25_TIGHT_CAP")"
-V25_SH_PB="$(AGENTVAULT_DIR="$SB_VAULT" "$HOME/.local/bin/agentvault" show wiki/playbooks/2026-12-04-demo-v2-case-study#tail-results)"
+V25_BR_TIGHT="$(AGENTVAULT_DIR="$SB_VAULT" "$REPO_DIR/bin/agentvault" brief demo-v2 --max-bytes "$V25_TIGHT_CAP")"
+V25_SH_PB="$(AGENTVAULT_DIR="$SB_VAULT" "$REPO_DIR/bin/agentvault" show wiki/playbooks/2026-12-04-demo-v2-case-study#tail-results)"
 
 if printf '%s' "$V25_JSON" | jq -e '
     ([.findings[] | select(.code=="EXTERNAL_NON_REPO_ADR_ARTIFACT" and .severity=="info")] | length) >= 1
@@ -474,15 +474,15 @@ if printf '%s' "$V25_JSON" | jq -e '
    && [[ "$V25_BR" != *"2026-12-01-demo-v2-pb1"* ]] \
    && [[ "$V25_BR_TIGHT" == *"ADR-001"* && "$V25_BR_TIGHT" == *"ADR-010"* && "$V25_BR_TIGHT" == *"Budget cap: omitted"* ]] \
    && [[ "$V25_SH_PB" == *"Closed Case Study"* && "$V25_SH_PB" == *"tail_sentinel_beyond_24k_cutoff"* && "$V25_SH_PB" != *"alpha filler sentence."* ]]; then
-    ok "v2.5.2 verify/brief/show checks passed (8KB soft brief + info downgrade, 0 BRANCH_MISMATCH_PATH on origin/main, worktree cap, ADR pinning, playbook 3/4 cap, global systems, WIKI_BUDGET_ADVISORY, clean --hop1-only, real selective #fragment show)"
+    ok "v2.6.0 verify/brief/show checks passed (8KB soft brief + info downgrade, 0 BRANCH_MISMATCH_PATH on origin/main, worktree cap, ADR pinning, playbook 3/4 cap, global systems, WIKI_BUDGET_ADVISORY, clean --hop1-only, real selective #fragment show)"
 else
-    fail "v2.5.2 verify/brief/show checks failed"
+    fail "v2.6.0 verify/brief/show checks failed"
 fi
 
 # 2h3. now set: valid write, >1500 B budget rejection, secret rejection
 if printf -- '- [VERIFIED] Sandbox now set update.\n' \
    | AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_LOCKS_DIR="$SB_LOCKS" \
-     "$HOME/.local/bin/agentvault" now set --project demo-v2 --agent codex >/dev/null \
+     "$REPO_DIR/bin/agentvault" now set --project demo-v2 --agent codex >/dev/null \
    && grep -q "^type: now$" "$SB_VAULT/projects/demo-v2/NOW.md" \
    && grep -q "^updated_at: " "$SB_VAULT/projects/demo-v2/NOW.md" \
    && grep -q "^workspace: $SB_PROJ_REPO$" "$SB_VAULT/projects/demo-v2/NOW.md" \
@@ -494,7 +494,7 @@ fi
 
 if python3 -c "print('- ' + 'x'*1600)" \
    | AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_LOCKS_DIR="$SB_LOCKS" \
-     "$HOME/.local/bin/agentvault" now set --project demo-v2 --agent codex >/dev/null 2>&1; then
+     "$REPO_DIR/bin/agentvault" now set --project demo-v2 --agent codex >/dev/null 2>&1; then
     fail "agentvault now set failed to reject >1500 B body"
 else
     ok "agentvault now set rejected >1500 B body without --force"
@@ -502,7 +502,7 @@ fi
 
 if printf -- '- Leaked token sk-FAKE1234567890abcdefghijklmno\n' \
    | AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_LOCKS_DIR="$SB_LOCKS" \
-     "$HOME/.local/bin/agentvault" now set --project demo-v2 --agent codex >/dev/null 2>&1; then
+     "$REPO_DIR/bin/agentvault" now set --project demo-v2 --agent codex >/dev/null 2>&1; then
     fail "agentvault now set failed to reject secret pattern"
 else
     ok "agentvault now set rejected secret pattern (exit 1)"
@@ -532,12 +532,12 @@ cat > "$SB_AG/prof1/antigravity-acp/brain/a1b2c3d4-1111-2222-3333-444455556666/.
 {"type":"PLANNER_RESPONSE","created_at":"2026-12-04T01:06:00Z","content":"Completed feat/frontend-redesign with cookie=SENSITIVECOOKIEVALUE123456789012345 and clean tests."}
 EOF
 
-IDX_COLD="$(AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_LOCKS_DIR="$SB_LOCKS" AGENTVAULT_INDEX_DB="$SB_IDX_DB" AGENTVAULT_CODEX_DIR="$SB_CODEX" AGENTVAULT_AG_DIR="$SB_AG" "$HOME/.local/bin/agentvault" index --rebuild)"
-IDX_INC="$(AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_LOCKS_DIR="$SB_LOCKS" AGENTVAULT_INDEX_DB="$SB_IDX_DB" AGENTVAULT_CODEX_DIR="$SB_CODEX" AGENTVAULT_AG_DIR="$SB_AG" "$HOME/.local/bin/agentvault" index)"
-REC_FE="$(AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_INDEX_DB="$SB_IDX_DB" "$HOME/.local/bin/agentvault" recall "frontend-redesign" --project demo-v2 --no-refresh)"
-REC_EXP="$(AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_INDEX_DB="$SB_IDX_DB" "$HOME/.local/bin/agentvault" recall "EXP-036" --project demo-v2 --no-refresh)"
-REC_GIT="$(AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_INDEX_DB="$SB_IDX_DB" "$HOME/.local/bin/agentvault" recall "drift check" --project demo-v2 --source git --no-refresh)"
-REC_TAIL="$(AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_INDEX_DB="$SB_IDX_DB" "$HOME/.local/bin/agentvault" recall "tail_sentinel_beyond_24k_cutoff" --project demo-v2 --no-refresh)"
+IDX_COLD="$(AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_LOCKS_DIR="$SB_LOCKS" AGENTVAULT_INDEX_DB="$SB_IDX_DB" AGENTVAULT_CODEX_DIR="$SB_CODEX" AGENTVAULT_AG_DIR="$SB_AG" "$REPO_DIR/bin/agentvault" index --rebuild)"
+IDX_INC="$(AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_LOCKS_DIR="$SB_LOCKS" AGENTVAULT_INDEX_DB="$SB_IDX_DB" AGENTVAULT_CODEX_DIR="$SB_CODEX" AGENTVAULT_AG_DIR="$SB_AG" "$REPO_DIR/bin/agentvault" index)"
+REC_FE="$(AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_INDEX_DB="$SB_IDX_DB" "$REPO_DIR/bin/agentvault" recall "frontend-redesign" --project demo-v2 --no-refresh)"
+REC_EXP="$(AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_INDEX_DB="$SB_IDX_DB" "$REPO_DIR/bin/agentvault" recall "EXP-036" --project demo-v2 --no-refresh)"
+REC_GIT="$(AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_INDEX_DB="$SB_IDX_DB" "$REPO_DIR/bin/agentvault" recall "drift check" --project demo-v2 --source git --no-refresh)"
+REC_TAIL="$(AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_INDEX_DB="$SB_IDX_DB" "$REPO_DIR/bin/agentvault" recall "tail_sentinel_beyond_24k_cutoff" --project demo-v2 --no-refresh)"
 DB_PERM="$(stat -c %a "$SB_IDX_DB")"
 LEAK_CNT="$(python3 -c "import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); print(c.execute(\"SELECT COUNT(*) FROM docs WHERE body LIKE '%FAKECODEXSECRET%' OR body LIKE '%SUPERSECRETBEARER%' OR body LIKE '%SENSITIVECOOKIE%'\").fetchone()[0])" "$SB_IDX_DB")"
 
@@ -558,7 +558,7 @@ fi
 PIDS=()
 for i in $(seq 1 10); do
     AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_LOCKS_DIR="$SB_LOCKS" \
-        "$HOME/.local/bin/agentvault" log --agent "worker-$i" --action "test" --target "t-$i.md" --summary "parallel entry $i" >/dev/null &
+        "$REPO_DIR/bin/agentvault" log --agent "worker-$i" --action "test" --target "t-$i.md" --summary "parallel entry $i" >/dev/null &
     PIDS+=($!)
 done
 for pid in "${PIDS[@]}"; do
@@ -575,7 +575,7 @@ fi
 HO_PATH="$(
     printf '## Summary of Work Completed\n- [VERIFIED] Sandbox handoff test\n' \
     | AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_LOCKS_DIR="$SB_LOCKS" \
-      "$HOME/.local/bin/agentvault" handoff --project knowledge --agent codex --title "Verify Handoff"
+      "$REPO_DIR/bin/agentvault" handoff --project knowledge --agent codex --title "Verify Handoff"
 )"
 if [ -f "$HO_PATH" ] && grep -q "Verify Handoff" "$HO_PATH"; then
     ok "agentvault handoff created immutable uniquely-named handoff note"
@@ -587,7 +587,7 @@ echo ""
 echo "=== 3. Backup & Accidental Deletion Recovery Test ==="
 AGENTVAULT_DIR="$SB_VAULT" AGENTVAULT_BACKUP_DIR="$SB_BACKUP" AGENTVAULT_LOCKS_DIR="$SB_LOCKS" \
     AGENTVAULT_INDEX_DB="$TMP_ROOT/sb-backup-episodic.db" AGENTVAULT_CODEX_DIR="$SB_CODEX" AGENTVAULT_AG_DIR="$SB_AG" \
-    bash "$REPO_DIR/scripts/backup-vault.sh" >/dev/null
+    AGENTVAULT_CLI="$REPO_DIR/bin/agentvault" bash "$REPO_DIR/scripts/backup-vault.sh" >/dev/null
 rm -f "$SB_VAULT/projects/knowledge/NOW.md"
 git -C "$SB_BACKUP/repo" show HEAD:projects/knowledge/NOW.md > "$SB_VAULT/projects/knowledge/NOW.md"
 if grep -q "Current Focus" "$SB_VAULT/projects/knowledge/NOW.md" && ls "$SB_BACKUP/archives/"agentvault-*.tar.gz >/dev/null 2>&1; then
