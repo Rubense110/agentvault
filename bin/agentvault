@@ -6,11 +6,11 @@ Commands:
   - brief [project] [--repo <path>] [--all-decisions] [--max-bytes 8000]  (alias: context)
   - query <term> [--project <slug>] [--zone ...] [--max-per-file N] [--max-results N]  (alias: search)
   - recall <query> [--project <slug>] [--source all|vault|sessions|git] [--limit 10] [--no-refresh] [--json]
-  - index [--rebuild] [--quiet]
-  - show <id> [--project <slug>]
+  - index [--rebuild | --stats [--json]] [--quiet]
+  - show <id> [--project <slug>] [--outline] [--page N | --full] [--max-bytes N]
   - verify [project] [--repo <path>] [--hop1-only] [--all] [--drift] [--json] [--strict]  (alias: lint)
   - hygiene-report [project] [--repo <path>]
-  - now set --project <slug> --agent <name> [--workspace <path>] [--file <path>] [--force]
+  - now set --project <slug> --agent <name> [--workspace <path>] [--file <path>] [--force] [--dry-run] [--verify] [--if-match <revision>]
   - status, handoff, log, init-project, lock, conflicts, backup
 """
 
@@ -1028,19 +1028,26 @@ def _wiki_matches_project(path: Path, meta: dict[str, Any], project: str) -> boo
     return any(slugify(str(t)) == proj_l for t in tags if str(t).strip())
 
 
+def _wiki_scope(path: Path, meta: dict[str, Any], known: list[str] | None = None) -> tuple[str, list[str]]:
+    """One scope contract for FTS, brief, query and expansion."""
+    owner = str(meta.get("project") or "").strip().lower()
+    shared = _parse_projects_list(meta.get("projects"))
+    if owner in ("global", "shared"):
+        return ("shared", shared) if shared else ("global", [])
+    if owner:
+        return slugify(owner), shared
+    if shared:
+        return (shared[0], []) if len(shared) == 1 else ("shared", shared)
+    if known is None:
+        root = VAULT_DIR / "projects"
+        known = [p.name for p in root.iterdir() if not p.is_symlink() and p.is_dir()] if root.is_dir() else []
+    matched = [p for p in known if _wiki_matches_project(path, meta, p)]
+    return (matched[0] if len(matched) == 1 else "unassigned"), []
+
+
 def _wiki_visible_for_project(path: Path, meta: dict[str, Any], project: str, *, include_global: bool = True) -> bool:
-    """Return True if a wiki note is visible under `--project <project>` (project-owned, shared, or global)."""
-    if _wiki_matches_project(path, meta, project):
-        return True
-    if not include_global:
-        return False
-    p_meta = str(meta.get("project") or "").strip().lower()
-    projects_list = _parse_projects_list(meta.get("projects"))
-    if p_meta == "global":
-        return True
-    if p_meta == "shared" and not projects_list:
-        return True
-    return False
+    owner, shared = _wiki_scope(path, meta)
+    return owner == project or project in shared or (include_global and owner == "global")
 
 
 def _handoff_project(path: Path, known_slugs: list[str] | None = None) -> str:
@@ -1078,20 +1085,8 @@ def collect_wiki_index(vault: Path, project: str | None = None) -> list[dict[str
             status = str(meta.get("status") or "").strip().lower()
             if status == "archived":
                 continue
-            p_meta = str(meta.get("project") or "").strip().lower()
-            projects_list = _parse_projects_list(meta.get("projects"))
-            if project:
-                if subdir in ("systems", "concepts"):
-                    is_global = p_meta == "global" or (p_meta == "shared" and not projects_list)
-                    if not is_global and not _wiki_matches_project(path, meta, project):
-                        continue
-                elif subdir == "playbooks":
-                    is_global = p_meta in ("", "global") or (p_meta == "shared" and not projects_list)
-                    if projects_list:
-                        if not _wiki_matches_project(path, meta, project):
-                            continue
-                    elif not is_global and not _wiki_matches_project(path, meta, project):
-                        continue
+            if project and not _wiki_visible_for_project(path, meta, project):
+                continue
             summary = str(meta.get("summary") or "").strip()
             if not summary:
                 summary = extract_h1(body) or path.stem
@@ -1892,6 +1887,9 @@ def _show_episodic_ref(ref_base: str, frag: str | None, explicit_project: str | 
         return 1
 
     try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='legacy_chunks'").fetchone():
+            print("Incompatible index. Run agentvault index.", file=sys.stderr)
+            return 1
         fields = "id, source_type, project, ts, ref, title, body, source_key, shared_projects"
         params = []
         if ref_base.startswith("doc:"):
@@ -1920,6 +1918,13 @@ def _show_episodic_ref(ref_base: str, frag: str | None, explicit_project: str | 
             print("Ambiguous session. Use one of: " + ", ".join(candidates[:8]), file=sys.stderr)
             return 3
         if frag and ref_base.startswith(("codex:", "antigravity:")):
+            legacy = conn.execute("SELECT ref FROM legacy_chunks WHERE old_ref=?", (f"{ref_base}#{frag}",)).fetchone()
+            if legacy:
+                if not legacy[0]:
+                    print("Legacy fragment changed or ambiguous. Run recall again.", file=sys.stderr)
+                    return 3
+                rows = [r for r in rows if r[4] == legacy[0]]
+                frag = legacy[0].partition("#")[2]
             rows = [r for r in rows if r[4].partition("#")[2] == frag or
                     (re.fullmatch(r"c\d+", frag) and r[4].partition("#")[2].startswith(frag + "-"))]
     except sqlite3.Error as exc:
@@ -2061,10 +2066,7 @@ def cmd_show(args: argparse.Namespace) -> int:
             return 1
         if explicit_project:
             wmeta, _ = parse_frontmatter(found.read_text(encoding="utf-8", errors="replace")[:2048])
-            if (explicit_project == "unassigned" and
-                    _extract_vault_docs(VAULT_DIR, found, _build_project_hints(VAULT_DIR)[0])[0] == "unassigned"):
-                pass
-            elif not _wiki_visible_for_project(found, wmeta, explicit_project, include_global=True):
+            if not _wiki_visible_for_project(found, wmeta, explicit_project):
                 print(
                     f"Wiki note '{found.relative_to(VAULT_DIR)}' belongs to another project "
                     f"(blocked under `--project {explicit_project}`).",
@@ -2106,7 +2108,11 @@ def cmd_show(args: argparse.Namespace) -> int:
             if not matches:
                 print(f"Handoff not found matching: {target}", file=sys.stderr)
                 return 1
-        found = matches[0]
+        exact = [p for p in matches if p.stem == sub]
+        if len(matches) > 1 and not exact:
+            print("Ambiguous handoff. Use the full handoff filename.", file=sys.stderr)
+            return 3
+        found = (exact or matches)[0]
         rel = str(found.relative_to(VAULT_DIR))
         return _show_file_or_fragment(found, rel, frag, outline=outline)
 
@@ -3279,7 +3285,8 @@ def _index_db_has_current_schema(db_path: Path) -> bool:
             if str(meta_rows.get("extractor_version") or "") != INDEX_EXTRACTOR_VERSION:
                 return False
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(docs)").fetchall()}
-            return "shared_projects" in cols
+            return {"shared_projects", "status"} <= cols and bool(conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='legacy_chunks'").fetchone())
         finally:
             conn.close()
     except sqlite3.Error:
@@ -3337,6 +3344,9 @@ def _open_index_db(db_path: Path, rebuild: bool = False) -> sqlite3.Connection:
             relationship TEXT NOT NULL,
             evidence TEXT NOT NULL,
             PRIMARY KEY(doc_id, project)
+        );
+        CREATE TABLE IF NOT EXISTS legacy_chunks (
+            old_ref TEXT PRIMARY KEY, ref TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_scope ON document_projects(project,doc_id);
 
@@ -3590,23 +3600,14 @@ def _extract_vault_docs(
 
     parts = Path(rel).parts
     project = "global"
-    shared_list = _parse_projects_list(meta.get("projects"))
+    shared_list = []
 
     if parts[0] == "projects" and len(parts) >= 2:
         project = slugify(parts[1])
     elif parts[0] == "handoffs":
         project = _handoff_project(path, known_slugs)
     elif parts[0] == "wiki":
-        p_meta_raw = str(meta.get("project") or "").strip().lower()
-        if p_meta_raw in ("global", "shared"):
-            project = "shared" if shared_list else "global"
-        elif p_meta_raw:
-            project = slugify(p_meta_raw)
-        elif shared_list:
-            project = shared_list[0] if len(shared_list) == 1 else "shared"
-        else:
-            matched = [slug for slug in known_slugs if _wiki_matches_project(path, meta, slug)]
-            project = matched[0] if len(matched) == 1 else "unassigned"
+        project, shared_list = _wiki_scope(path, meta, known_slugs)
     elif parts[0] == "global":
         project = "global"
 
@@ -3806,6 +3807,7 @@ def _extract_codex_docs(
                 # Fork rollouts can embed the entire parent, including its metadata.
                 if (payload.get("id") or payload.get("session_id")) != session_id:
                     inherited = True
+                    parent = parent or str(payload.get("id") or payload.get("session_id") or "")
                 continue
             if rec_type == "event_msg" and payload.get("type") == "thread_settings_applied":
                 if inherited:
@@ -3822,7 +3824,10 @@ def _extract_codex_docs(
                 sid = str(payload.get("id") or payload.get("session_id") or "").strip()
                 if sid:
                     session_id = sid
-                    parent = str(payload.get("parent_thread_id") or payload.get("forked_from_id") or "")
+                    parent = str(payload.get("parent_thread_id") or payload.get("forked_from_id")
+                                 or payload.get("forked_from_thread_id") or "")
+                    if not parent and payload.get("session_id") not in (sid, None):
+                        parent = str(payload["session_id"])
                 if payload.get("timestamp"):
                     ts = str(payload["timestamp"])[:19]
                 if payload.get("cwd"):
@@ -3908,6 +3913,8 @@ def _extract_codex_docs(
         m_id = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", path.name, flags=re.IGNORECASE)
         session_id = m_id.group(1) if m_id else path.stem
     project = _infer_session_project(None, cwds, "", known_slugs, project_repos)
+    if not re.fullmatch(r"[a-zA-Z0-9._-]{8,}", session_id) or detect_secrets(session_id):
+        session_id = hashlib.sha256(str(path.relative_to(CODEX_DIR)).encode()).hexdigest()
     if inherited:
         messages.clear()
     docs = _session_chunks(f"codex:{session_id}", ts, messages, project, project_repos, hints)
@@ -3957,6 +3964,8 @@ def _extract_ag_docs(
             conv_id = parts[b_idx + 1]
     if not conv_id:
         conv_id = path.parent.name
+    if not re.fullmatch(r"[a-zA-Z0-9._-]{8,}", conv_id) or detect_secrets(conv_id):
+        conv_id = hashlib.sha256(str(path.relative_to(AG_DIR)).encode()).hexdigest()
     base_ref = f"antigravity:{conv_id}"
 
     with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -4059,6 +4068,32 @@ def _query_index_coverage_summary(db_path: Path) -> dict[str, Any]:
         return {"available": False}
 
 
+def _preserve_legacy_chunks(conn: sqlite3.Connection) -> None:
+    """Never rebind a v2 position to different text after segmentation changes."""
+    if not INDEX_DB.is_file():
+        return
+    try:
+        with contextlib.closing(sqlite3.connect(INDEX_DB.resolve().as_uri() + "?mode=ro", uri=True)) as old:
+            if old.execute("SELECT 1 FROM sqlite_master WHERE name='legacy_chunks'").fetchone():
+                conn.executemany("INSERT INTO legacy_chunks VALUES (?,?)", old.execute(
+                    "SELECT old_ref,ref FROM legacy_chunks"))
+                return
+            if old.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone() != ("2",):
+                return
+            rows = old.execute("""SELECT ref,source_key,body FROM docs
+                                  WHERE source_type IN ('codex_session','antigravity_session')
+                                  AND instr(ref,'#c')>0""")
+            for ref, key, body in rows:
+                matches = conn.execute("SELECT ref FROM docs WHERE source_key=? AND body=?", (key, body)).fetchall()
+                target = matches[0][0] if len(matches) == 1 else None
+                conn.execute("""INSERT INTO legacy_chunks VALUES (?,?)
+                                ON CONFLICT(old_ref) DO UPDATE SET ref=NULL""", (ref, target))
+    except sqlite3.DatabaseError as exc:
+        # A corrupt control DB cannot supply aliases. Rebuild only from original sources.
+        if getattr(exc, "sqlite_errorcode", None) not in (sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_ERROR):
+            raise
+
+
 def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, Any]:
     t0 = time.monotonic()
     with acquire_lock("episodic-index"):
@@ -4087,6 +4122,7 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
             now_iso = utc_now()
             known_slugs, project_repos = _build_project_hints(VAULT_DIR)
             adr_badges = load_all_adr_badges(VAULT_DIR)
+            # Per-run extraction caps apply to changed sources. Use --rebuild to resample all.
             scope_key = hashlib.sha256(repr((known_slugs, project_repos, adr_badges)).encode()).hexdigest()
             git_commit_limit = _int_env("AGENTVAULT_INDEX_GIT_COMMITS", 200, min_val=1)
 
@@ -4229,19 +4265,26 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                                                         "refs/heads", "refs/remotes"])
                     if rc_refs:
                         raise OSError("Unable to enumerate repository branches")
-                    fingerprint = hashlib.sha256(f"{head_full}:{refs}:{git_commit_limit}".encode()).hexdigest()
+                    branch_limit = _int_env("AGENTVAULT_INDEX_BRANCH_COMMITS", 32, min_val=0)
+                    fingerprint = hashlib.sha256(
+                        f"{head_full}:{refs}:{git_commit_limit}:{branch_limit}".encode()).hexdigest()
                     skey = f"git:{pname}:{repo_path}"
                     seen_keys.add(skey)
                     prev = existing.get(skey)
                     if prev and prev[2] == fingerprint:
                         continue
-                    rc_log, log_out = _run_git(
-                        repo_path,
-                        ["log", "-n", str(git_commit_limit), "--format=%H%x1f%h%x1f%cI%x1f%s%x1f%b%x1e", "HEAD", "--branches", "--remotes"],
-                    )
+                    # Keep the existing HEAD window even on busy feature branches.
+                    fmt = "--format=%H%x1f%h%x1f%cI%x1f%s%x1f%b%x1e"
+                    rc_log, log_out = _run_git(repo_path, ["log", "-n", str(git_commit_limit), fmt, "HEAD"])
                     docs_list = []
                     if rc_log:
                         raise OSError("Git history unavailable")
+                    if branch_limit:
+                        rc_br, extra = _run_git(repo_path, ["log", "-n", str(branch_limit), fmt,
+                                                            "--branches", "--remotes", "--not", "HEAD"])
+                        if rc_br:
+                            raise OSError("Branch history unavailable")
+                        log_out += "\x1e" + extra
                     if log_out:
                         for rec in log_out.split("\x1e"):
                             rec = rec.strip()
@@ -4267,9 +4310,12 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                     conn.execute("DELETE FROM indexed_sources WHERE source_key = ?", (sk,))
                     pruned += 1
                 conn.execute("INSERT OR REPLACE INTO schema_meta VALUES ('last_success',?)", (now_iso,))
+                if conn.execute("SELECT COUNT(*) FROM indexed_sources").fetchone()[0] != len(seen_keys):
+                    raise sqlite3.IntegrityError("Incomplete source inventory")
                 if conn.execute("PRAGMA foreign_key_check").fetchone():
                     raise sqlite3.IntegrityError("Invalid project associations")
                 if tmp_db is not None:
+                    _preserve_legacy_chunks(conn)
                     if conn.execute("PRAGMA integrity_check").fetchone() != ("ok",):
                         raise sqlite3.IntegrityError("Index integrity check failed")
                     conn.execute("INSERT INTO docs_fts(docs_fts,rank) VALUES('integrity-check',1)")
@@ -4338,12 +4384,17 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
 
 
 def cmd_index(args: argparse.Namespace) -> int:
+    if args.json and not args.stats:
+        print("Use index --stats --json for JSON output.", file=sys.stderr)
+        return 2
     if args.stats:
         try:
             stats = _query_index_coverage_summary(INDEX_DB)
             stats.pop("partial_details", None)
             with contextlib.closing(sqlite3.connect(INDEX_DB.resolve().as_uri() + "?mode=ro", uri=True)) as db:
                 stats.update(dict(db.execute("SELECT key,value FROM schema_meta WHERE key IN ('last_success','schema_version','extractor_version')")))
+                stats["untrusted_data"] = True
+                stats["trust_notice"] = UNTRUSTED_JSON_NOTICE
                 stats["integrity"] = db.execute("PRAGMA integrity_check").fetchone()[0]
                 stats["duplicate_refs"] = db.execute("SELECT count(*)-count(DISTINCT ref) FROM docs").fetchone()[0]
                 stats["unassigned_sources"] = db.execute("SELECT count(*) FROM indexed_sources WHERE project='unassigned'").fetchone()[0]
@@ -4352,8 +4403,11 @@ def cmd_index(args: argparse.Namespace) -> int:
             if args.json:
                 print(json.dumps(stats, sort_keys=True))
             else:
+                print(UNTRUSTED_BEGIN)
                 for key, value in stats.items():
-                    print(f"{key}: {value}")
+                    if key not in ("trust_notice", "untrusted_data"):
+                        print(f"{key}: {value}")
+                print(UNTRUSTED_END)
             return int(stats["integrity"] != "ok" or stats["duplicate_refs"] != 0)
         except (sqlite3.Error, OSError):
             print("Index unavailable or outdated. Run agentvault index.", file=sys.stderr)
@@ -4695,15 +4749,26 @@ def cmd_status(_args: argparse.Namespace) -> int:
         print(f"Latest local archive age: {int(time.time() - archives[-1].stat().st_mtime)} s")
     if INDEX_DB.exists():
         print(f"Local index age: {int(time.time() - INDEX_DB.stat().st_mtime)} s")
-    for unit in ("agentvault-livesync.service", "agentvault-backup.timer"):
-        res = subprocess.run(
-            ["systemctl", "--user", "is-active", unit],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        state = (res.stdout or res.stderr).strip() or "unknown"
-        print(f"systemd {unit}: {state}")
+    for unit in ("agentvault-livesync.service", "agentvault-backup.timer", "agentvault-backup.service"):
+        try:
+            res = subprocess.run(
+                ["systemctl", "--user", "show", unit, "-p", "ActiveState,ActiveEnterTimestamp,Result,NRestarts,ExecMainStatus"],
+                capture_output=True, text=True, timeout=3, check=False)
+            state = " ".join(res.stdout.splitlines()) if res.returncode == 0 else ""
+        except (OSError, subprocess.TimeoutExpired):
+            state = ""
+        print(f"systemd {unit}: {state or 'unknown'}")
+    try:
+        # Match fixed messages only. Raw service logs can contain private material.
+        res = subprocess.run(["journalctl", "--user", "-u", "agentvault-backup.service",
+                              "--grep", "Index refresh completed|Backup completed but index refresh failed",
+                              "-n", "1", "--no-pager", "-o", "cat"], capture_output=True,
+                             text=True, timeout=3, check=False)
+        last_refresh = ("failed" if "index refresh failed" in res.stdout else
+                        "ok" if "Index refresh completed" in res.stdout else "unknown")
+    except (OSError, subprocess.TimeoutExpired):
+        last_refresh = "unknown"
+    print(f"Last backup index refresh: {last_refresh}")
 
     backup_repo = BACKUP_DIR / "repo"
     if (backup_repo / ".git").is_dir():
@@ -5018,7 +5083,7 @@ def _pages(text: str, capacity: int):
 def _bounded_output(args):
     # Apply once per invocation. Keep JSON machine-readable and complete.
     if getattr(args, "json", False):
-        if args.page:
+        if args.page is not None:
             print("Use --limit for JSON results.", file=sys.stderr)
             return 2
         return args.func(args)
@@ -5061,6 +5126,8 @@ class VaultParser(argparse.ArgumentParser):
         # argparse echoes unknown values, which may contain the entire proposed note.
         if message.startswith("unrecognized arguments:"):
             message = "unknown argument. See --help. Use stdin or --file for note bodies."
+        elif "invalid choice" in message or "invalid int value" in message:
+            message = "invalid argument value. See --help."
         super().error(message)
 
 
@@ -5069,6 +5136,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="agentvault",
         description="AgentVault v2.6.0 — Provider-agnostic Materialized-View + Live-Git + FTS5 Episodic CLI",
     )
+    p.add_argument("--version", action="version", version="AgentVault v2.6.0")
     sub = p.add_subparsers(dest="subcmd", required=True)
 
     sub.add_parser("status", help="Show vault, LiveSync, and backup health").set_defaults(func=cmd_status)

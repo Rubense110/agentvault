@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import sqlite3
@@ -89,6 +90,7 @@ def repeat_measured(
         "failed_runs": failed_runs,
         "rcs": rcs,
         "median_ms": round(statistics.median(times), 2),
+        "p95_ms": sorted(times)[math.ceil(len(times)*.95)-1],
         "min_ms": round(min(times), 2),
         "max_ms": round(max(times), 2),
         "peak_rss_kb_max": max(rss),
@@ -347,6 +349,11 @@ def main() -> int:
             "peak_rss_kb_max": max(s["peak_rss_kb"] for s in inc_changed_samples),
         }
 
+        long_session = next(Path(env["AGENTVAULT_CODEX_DIR"]).rglob("*cc000001*.jsonl"))
+        with long_session.open("a", encoding="utf-8") as f:
+            f.write("\n"+json.dumps({"type":"event_msg","payload":{"type":"agent_message",
+                                                       "message":"LONG_UPDATE " + "more " * 1000}})+"\n")
+        changed = run_measured([*cli, "index", "--quiet"], env)
         brief_m = repeat_measured([*cli, "brief", "alpha"], env, runs=args.runs, cwd=repo_alpha)
         recall_hot = repeat_measured([*cli, "recall", "WIKI_DOC_MIDDLE_MARKER", "--project", "alpha", "--no-refresh"], env, runs=args.runs)
 
@@ -421,6 +428,8 @@ def main() -> int:
             },
             "index_incremental_noop": idx_noop,
             "index_incremental_changed": idx_changed,
+            "index_long_session": {k: changed[k] for k in ("rc","elapsed_ms","peak_rss_kb")},
+            "startup": repeat_measured([*cli, "--help"], env, runs=args.runs),
             "brief": brief_m,
             "verify_hop1": repeat_measured([*cli, "verify", "alpha", "--hop1-only"], env, runs=args.runs),
             "verify_full": repeat_measured([*cli, "verify", "alpha"], env, runs=args.runs),
@@ -440,9 +449,9 @@ def main() -> int:
             real_env["AGENTVAULT_INDEX_DB"] = str(real_idx_db)
             real_env["AGENTVAULT_LOCKS_DIR"] = str(real_locks)
             r_full = run_measured([*cli, "index", "--rebuild", "--quiet"], real_env)
-            r_noop = repeat_measured([*cli, "index", "--quiet"], real_env, runs=3)
-            r_brief = repeat_measured([*cli, "brief", "knowledge"], real_env, runs=3)
-            r_rec = repeat_measured([*cli, "recall", "LiveSync", "--project", "knowledge", "--no-refresh"], real_env, runs=3)
+            r_noop = repeat_measured([*cli, "index", "--quiet"], real_env, runs=args.runs)
+            r_brief = repeat_measured([*cli, "brief", "knowledge"], real_env, runs=args.runs)
+            r_rec = repeat_measured([*cli, "recall", "LiveSync", "--project", "knowledge", "--no-refresh"], real_env, runs=args.runs)
             conn = sqlite3.connect(str(real_idx_db))
             docs_total = conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
             docs_by_source = dict(conn.execute("SELECT source_type, COUNT(*) FROM docs GROUP BY source_type").fetchall())
@@ -464,6 +473,11 @@ def main() -> int:
                 },
                 "index_incremental_noop": r_noop,
                 "brief_knowledge": r_brief,
+                "show_knowledge": repeat_measured([*cli, "show", "ADR-005", "--project", "knowledge"],
+                                                  real_env, runs=args.runs),
+                "verify_hop1": repeat_measured([*cli, "verify", "knowledge", "--hop1-only"],
+                                               real_env, runs=args.runs),
+                "verify_full": repeat_measured([*cli, "verify", "knowledge"], real_env, runs=args.runs),
                 "recall_hot_knowledge": r_rec,
             }
 
@@ -473,6 +487,7 @@ def main() -> int:
         "index_full",
         "index_incremental_noop",
         "index_incremental_changed",
+        "startup", "index_long_session", "verify_hop1", "verify_full",
         "brief",
         "recall_hot",
         "recall_stale_refresh",
@@ -483,9 +498,12 @@ def main() -> int:
             failed_ops.append(f"synthetic.{op_name}")
     if "real_corpus_isolated" in report:
         rcorp = report["real_corpus_isolated"]
-        for op_name in ("index_full", "index_incremental_noop", "brief_knowledge", "recall_hot_knowledge"):
+        for op_name in ("index_full", "index_incremental_noop", "brief_knowledge", "show_knowledge",
+                        "verify_hop1", "verify_full", "recall_hot_knowledge"):
             if int(rcorp[op_name].get("rc", 0)) != 0:
                 failed_ops.append(f"real_corpus_isolated.{op_name}")
+    if syn["coverage_passed"] != syn["coverage_total"]:
+        failed_ops.append("synthetic.coverage")
     report["all_ok"] = len(failed_ops) == 0
     report["failed_operations"] = failed_ops
 

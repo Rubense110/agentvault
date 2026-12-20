@@ -200,3 +200,61 @@ class OutputTests(AgentVaultBaseTest):
         r = self.run_cli(["verify","alpha","--hop1-only","--json"])
         self.assertNotEqual(r.returncode,0)
         self.assertIn("SECRET_LEAK",r.stdout)
+
+
+class OperationalTests(AgentVaultBaseTest):
+    def test_feature_history_preserves_head_window(self):
+        from test_agentvault import git_run
+        r = self.repo_alpha
+        git_run(r, "switch", "-c", "extra")
+        git_run(r, "commit", "--allow-empty", "-m", "BRANCHFIXTURE")
+        git_run(r, "switch", "main")
+        git_run(r, "commit", "--allow-empty", "-m", "HEADFIXTURE")
+        opts = {"AGENTVAULT_INDEX_GIT_COMMITS":"1"}
+        self.assertEqual(self.run_cli(["index"],env_extra=opts).returncode,0)
+        with sqlite3.connect(self.idx_db) as db:
+            titles = {r[0] for r in db.execute("SELECT title FROM docs WHERE project='alpha' AND source_type='git_commit'")}
+        self.assertEqual(titles, {"BRANCHFIXTURE","HEADFIXTURE"})
+        opts["AGENTVAULT_INDEX_BRANCH_COMMITS"] = "0"
+        self.assertEqual(self.run_cli(["index"],env_extra=opts).returncode,0)
+        self.assertNotIn("BRANCHFIXTURE",self.run_cli(["recall","BRANCHFIXTURE","--no-refresh"]).stdout)
+
+    def test_concurrent_now_updates(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import re
+        rev = re.search("revision=([0-9a-f]+)", self.run_cli(["show","projects/alpha/NOW.md"]).stdout)[1]
+        args = ["now","set","--project","alpha","--agent","test","--if-match",rev]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            codes = list(pool.map(lambda text:self.run_cli(args,stdin_text=text).returncode, ("ONE", "TWO")))
+        self.assertEqual(sorted(codes), [0,4])
+
+    def test_backup_survives_failed_refresh(self):
+        import subprocess
+        from test_agentvault import BACKUP_SCRIPT
+        out = subprocess.run(["bash", BACKUP_SCRIPT],env={**self.env,"AGENTVAULT_CLI":"/bin/false"},
+                             capture_output=True,text=True)
+        self.assertEqual(out.returncode,0,out.stderr)
+        self.assertIn("Backup completed but index refresh failed",out.stderr)
+        self.assertIn("Created daily archive",out.stdout)
+
+    def test_legacy_migration(self):
+        uid = "ffffffff-0000-4000-8000-000000000001"
+        path = self.codex_dir/"sessions"/f"rollout-{uid}.jsonl"
+        path.write_text(json.dumps({"type":"session_meta","payload":{"id":uid}})+"\n"+
+                        json.dumps({"type":"event_msg","payload":{"type":"agent_message","message":"LEGACYBODY"}}))
+        self.assertEqual(self.run_cli(["index"]).returncode,0)
+        ref = "codex:ffffffff#c1"
+        with sqlite3.connect(self.idx_db) as db:
+            db.execute("DROP TABLE legacy_chunks")
+            db.execute("UPDATE schema_meta SET value='2' WHERE key='schema_version'")
+            db.execute("UPDATE docs SET ref=? WHERE source_type='codex_session'",(ref,))
+        self.assertEqual(self.run_cli(["index"]).returncode,0)
+        self.assertIn("LEGACYBODY",self.run_cli(["show",ref]).stdout)
+        path.write_text(path.read_text().replace("LEGACYBODY","REPLACED"))
+        self.assertEqual(self.run_cli(["index","--rebuild"]).returncode,0)
+        self.assertNotEqual(self.run_cli(["show",ref]).returncode,0)
+
+    def test_read_only_stats_missing_index(self):
+        r = self.run_cli(["index","--stats","--json"])
+        self.assertNotEqual(r.returncode,0)
+        self.assertFalse(self.idx_db.exists())
