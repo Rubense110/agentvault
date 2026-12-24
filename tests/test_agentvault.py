@@ -122,6 +122,7 @@ class AgentVaultBaseTest(unittest.TestCase):
                 "AGENTVAULT_CODEX_DIR": str(self.codex_dir),
                 "AGENTVAULT_AG_DIR": str(self.ag_dir),
                 "AGENTVAULT_BACKUP_DIR": str(self.backup_dir),
+                "AGENTVAULT_T3_STATE_DB": "",
             }
         )
 

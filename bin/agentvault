@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agentvault — Provider-agnostic CLI for AgentVault v2.6.1 (Materialized-View + Live-Git + FTS5 Episodic Index).
+"""agentvault — Provider-agnostic CLI for AgentVault v2.6.2 (Materialized-View + Live-Git + FTS5 Episodic Index).
 
 Python 3 standard library only (including sqlite3 FTS5).
 Commands:
@@ -1232,14 +1232,41 @@ def render_brief(
         else:
             sec_inv = f"## 2. Invariants\n- (missing projects/{project}/INVARIANTS.md)"
 
+        now_date_str = ""
         if now_ok:
             now_meta, now_body = parse_frontmatter(now_path.read_text(encoding="utf-8", errors="replace"))
             now_date = now_meta.get("updated_at") or now_meta.get("updated")
-            now_upd = f" (updated {now_date})" if now_date else ""
-            sec_now = f"## 3. Current Focus (NOW){now_upd}\n{_strip_leading_h1(now_body)}"
+            now_date_str = str(now_date).strip() if now_date else ""
+            now_upd = f" (updated {now_date_str})" if now_date_str else ""
+            stale_note = ""
+            if (
+                re.match(r"^\d{4}-\d{2}-\d{2}(?:$|\D)", now_date_str)
+                and repo is not None
+                and git_info.get("available")
+                and not git_info.get("unborn")
+            ):
+                if re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", now_date_str):
+                    cutoff = now_date_str
+                else:
+                    now_day = now_date_str[:10]
+                    cutoff = f"{now_day}T23:59:59Z"
+                    try:
+                        mtime_utc = dt.datetime.fromtimestamp(now_path.stat().st_mtime, tz=dt.timezone.utc)
+                        if mtime_utc.strftime("%Y-%m-%d") == now_day:
+                            cutoff = mtime_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    except OSError:
+                        pass
+                rc_cnt, cnt_raw = _run_git(
+                    repo,
+                    ["rev-list", "--count", f"--after={cutoff}", "HEAD"],
+                )
+                if rc_cnt == 0 and cnt_raw.isdigit() and int(cnt_raw) > 0:
+                    stale_note = f" [STALE: {int(cnt_raw)} newer commit(s) on HEAD — verify against git log]"
+            sec_now = f"## 3. Current Focus (NOW){now_upd}{stale_note}\n{_strip_leading_h1(now_body)}"
         else:
             sec_now = f"## 3. Current Focus (NOW)\n- (missing projects/{project}/NOW.md)"
     elif state_ok:
+        now_date_str = ""
         st_meta, st_body = parse_frontmatter(state_path.read_text(encoding="utf-8", errors="replace"))
         st_date = st_meta.get("updated_at") or st_meta.get("updated")
         st_upd = f" (updated {st_date})" if st_date else ""
@@ -1247,12 +1274,15 @@ def render_brief(
         sec_inv = f"## 2. Legacy State (STATE.md fallback){st_upd}\n{capped_body}"
         sec_now = ""
     else:
+        now_date_str = ""
         sec_inv = f"## 2. Invariants\n- (Project `{project}` not initialized in {vault}/projects/)"
         sec_now = ""
 
     # Auto-Derived Active Decisions
     active_adrs = [r for r in adr_dag["adrs"] if r["derived_status"] == "active"]
     superseded_adrs = [r for r in adr_dag["adrs"] if r["derived_status"] == "superseded"]
+
+    DEFAULT_BRIEF_MAX_ACTIVE_ADRS = 10
 
     def build_decisions_section(limit_active: int | None = None) -> str:
         lines = ["## 4. Active Decisions (Auto-Derived)"]
@@ -1264,13 +1294,14 @@ def render_brief(
                 ext = f" [ext {','.join(r['extends'])}]" if r["extends"] else ""
                 lines.append(f"- `{r['id']}` {adr_status_badge(r)} {truncate_text(r['title'], 56)}{ext}")
         else:
-            if limit_active is not None and len(active_adrs) > limit_active:
+            eff_limit = limit_active if limit_active is not None else DEFAULT_BRIEF_MAX_ACTIVE_ADRS
+            if len(active_adrs) > eff_limit:
                 # Pin foundational ADRs (first 2 active ADRs + any ADR with pin: true)
                 pinned_indices = {i for i, r in enumerate(active_adrs) if i < 2 or r.get("pin")}
-                if len(pinned_indices) >= limit_active:
-                    selected_indices = sorted(pinned_indices)[:limit_active]
+                if len(pinned_indices) >= eff_limit:
+                    selected_indices = sorted(pinned_indices)[:eff_limit]
                 else:
-                    rem_slots = limit_active - len(pinned_indices)
+                    rem_slots = eff_limit - len(pinned_indices)
                     unpinned = [i for i in range(len(active_adrs)) if i not in pinned_indices]
                     tail_indices = unpinned[-rem_slots:] if rem_slots > 0 else []
                     selected_indices = sorted(pinned_indices | set(tail_indices))
@@ -1283,7 +1314,7 @@ def render_brief(
                 shown = active_adrs
             for r in shown:
                 ext = f" [ext {','.join(r['extends'])}]" if r["extends"] else ""
-                lines.append(f"- `{r['id']}`: {truncate_text(r['title'], 40)}{ext}")
+                lines.append(f"- `{r['id']}`: {truncate_text(r['title'], 52)}{ext}")
             sup_ids = ", ".join(r["id"] for r in superseded_adrs) if superseded_adrs else "none"
             lines.append(
                 f"- *(Active: {len(active_adrs)} | Superseded hidden: {len(superseded_adrs)} [{sup_ids}])*"
@@ -1332,11 +1363,20 @@ def render_brief(
                 lines.append(f"- `{eid}`: {truncate_text(title, 52)}")
         if latest_ho:
             ho_id = latest_ho["stem"].split("-")[-1]
-            lines.append(
-                f"**Latest Handoff (`handoff/{ho_id}`, {latest_ho['created_at']}):** {truncate_text(latest_ho['title'], 48)}"
-            )
-            if include_handoff_snippet and latest_ho["snippet"]:
-                lines.append(f"  - {truncate_text(latest_ho['snippet'], 90)}")
+            ho_created = latest_ho["created_at"]
+            ho_day = ho_created[:10] if re.match(r"^\d{4}-\d{2}-\d{2}(?:$|\D)", ho_created) else ""
+            now_day_cmp = now_date_str[:10] if re.match(r"^\d{4}-\d{2}-\d{2}(?:$|\D)", now_date_str) else ""
+            ho_older_than_now = bool(ho_day and now_day_cmp and ho_day < now_day_cmp)
+            if ho_older_than_now:
+                lines.append(
+                    f"**Latest Handoff (`handoff/{ho_id}`, {ho_day}, older than NOW):** {truncate_text(latest_ho['title'], 48)}"
+                )
+            else:
+                lines.append(
+                    f"**Latest Handoff (`handoff/{ho_id}`, {ho_created}):** {truncate_text(latest_ho['title'], 48)}"
+                )
+                if include_handoff_snippet and latest_ho["snippet"]:
+                    lines.append(f"  - {truncate_text(latest_ho['snippet'], 90)}")
         lines.append(
             f"**Hop 2/3:** `agentvault recall \"<term>\" --project {project}` | "
             f"`agentvault query <term> --project {project}` | "
@@ -1375,7 +1415,8 @@ def render_brief(
             truncated = True
         if len(full_text.encode("utf-8")) > max_bytes and not all_decisions:
             # Step 3: progressively limit active ADRs shown
-            for k in range(len(active_adrs) - 1, 2, -1):
+            start_cap = min(len(active_adrs), DEFAULT_BRIEF_MAX_ACTIVE_ADRS) - 1
+            for k in range(start_cap, 2, -1):
                 sec_dec = build_decisions_section(limit_active=k)
                 full_text = assemble(sec_git, sec_dec, sec_ref)
                 if len(full_text.encode("utf-8")) <= max_bytes:
@@ -3264,10 +3305,12 @@ def cmd_now_set(args: argparse.Namespace) -> int:
 
     if args.file:
         raw = Path(args.file).read_text(encoding="utf-8")
+    elif getattr(args, "body", None) is not None:
+        raw = str(args.body)
     elif not sys.stdin.isatty():
         raw = sys.stdin.read()
     else:
-        print("Error: provide NOW.md body via --file or stdin.", file=sys.stderr)
+        print("Error: provide NOW.md body via --file, --body/--text, or stdin.", file=sys.stderr)
         return 2
 
     # Strip accidental leading YAML frontmatter
@@ -3860,10 +3903,61 @@ def _session_chunks(base, ts, messages, primary, repos, hints):
     return primary, docs, total - len(docs), truncated
 
 
+def _load_t3_session_projects(known_slugs: list[str], project_repos: dict[str, Path]) -> dict[str, str]:
+    """Read-only fallback mapping of session UUID -> vault project slug via T3 Code statev2.sqlite."""
+    raw_env = os.environ.get("AGENTVAULT_T3_STATE_DB")
+    if raw_env is not None:
+        if not raw_env.strip():
+            return {}
+        db_path = Path(raw_env).expanduser()
+    else:
+        db_path = Path.home() / ".t3" / "userdata" / "statev2.sqlite"
+    if not db_path.is_file():
+        return {}
+    mapping: dict[str, str] = {}
+    common_cache: dict[str, str | None] = {}
+    try:
+        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            rows = conn.execute(
+                """SELECT pt.provider_session_id, pt.payload_json, p.workspace_root
+                   FROM orchestration_v2_projection_provider_threads pt
+                   JOIN orchestration_v2_projection_threads t ON t.thread_id = pt.thread_id
+                   JOIN projection_projects p ON p.project_id = t.project_id
+                   WHERE p.workspace_root IS NOT NULL"""
+            ).fetchall()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return {}
+
+    for sid, pj, ws in rows:
+        ws_str = str(ws or "").strip()
+        if not ws_str:
+            continue
+        matched = _match_path_to_project(ws_str, known_slugs, project_repos, common_cache)
+        if len(matched) != 1:
+            continue
+        slug = next(iter(matched))
+        if sid:
+            mapping[str(sid).strip()] = slug
+        if pj:
+            try:
+                d = json.loads(pj)
+                nid = ((d.get("nativeThreadRef") or {}).get("nativeId") or "").strip()
+                if nid:
+                    mapping[nid] = slug
+            except Exception:
+                pass
+    return mapping
+
+
 def _extract_codex_docs(
     path: Path,
     known_slugs: list[str],
     project_repos: dict[str, Path],
+    t3_session_projects: dict[str, str] | None = None,
 ) -> tuple[str, list[SessionChunk], int, int, str, bool]:
     st = path.stat()
     fallback_ts = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).strftime("%Y-%m-%d")
@@ -4006,6 +4100,8 @@ def _extract_codex_docs(
         m_id = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", path.name, flags=re.IGNORECASE)
         session_id = m_id.group(1) if m_id else path.stem
     project = _infer_session_project(None, cwds, "", known_slugs, project_repos)
+    if project == "unassigned" and t3_session_projects and session_id in t3_session_projects:
+        project = t3_session_projects[session_id]
     if not re.fullmatch(r"[a-zA-Z0-9._-]{8,}", session_id) or detect_secrets(session_id):
         session_id = hashlib.sha256(str(path.relative_to(CODEX_DIR)).encode()).hexdigest()
     if inherited:
@@ -4039,6 +4135,7 @@ def _extract_ag_docs(
     path: Path,
     known_slugs: list[str],
     project_repos: dict[str, Path],
+    t3_session_projects: dict[str, str] | None = None,
 ) -> tuple[str, list[SessionChunk], int, int, str, bool]:
     st = path.stat()
     fallback_ts = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).strftime("%Y-%m-%d")
@@ -4117,6 +4214,8 @@ def _extract_ag_docs(
             observed.update(_project_signals(text, project_repos))
         if len(observed) == 1:
             project = next(iter(observed))
+        elif t3_session_projects and conv_id in t3_session_projects:
+            project = t3_session_projects[conv_id]
     return (*_session_chunks(base_ref, ts or fallback_ts, messages, project, project_repos, hints), "", False)
 
 
@@ -4256,8 +4355,10 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
             now_iso = utc_now()
             known_slugs, project_repos = _build_project_hints(VAULT_DIR)
             adr_badges = load_all_adr_badges(VAULT_DIR)
+            t3_session_projects = _load_t3_session_projects(known_slugs, project_repos)
+            t3_tag = "t3-fallback-v1" if t3_session_projects else ""
             # Per-run extraction caps apply to changed sources. Use --rebuild to resample all.
-            scope_key = hashlib.sha256(repr((known_slugs, project_repos, adr_badges)).encode()).hexdigest()
+            scope_key = hashlib.sha256(repr((known_slugs, project_repos, adr_badges, t3_tag)).encode()).hexdigest()
             git_commit_limit = _int_env("AGENTVAULT_INDEX_GIT_COMMITS", 200, min_val=1)
             branch_limit = _int_env("AGENTVAULT_INDEX_BRANCH_COMMITS", 32, min_val=0)
 
@@ -4454,11 +4555,15 @@ def run_episodic_index(rebuild: bool = False, quiet: bool = False) -> dict[str, 
                                   docs_list, omitted, status=state)
 
                 for skey, path, st in codex_pending:
-                    proj, docs_list, omitted, tmsgs, parent, uncertain = _extract_codex_docs(path, known_slugs, project_repos)
+                    proj, docs_list, omitted, tmsgs, parent, uncertain = _extract_codex_docs(
+                        path, known_slugs, project_repos, t3_session_projects
+                    )
                     upsert_source(skey, "codex_session", proj, "", st.st_mtime_ns, st.st_size, "", docs_list, omitted, tmsgs, parent=parent, uncertain=uncertain)
 
                 for skey, path, st in ag_pending:
-                    proj, docs_list, omitted, tmsgs, parent, uncertain = _extract_ag_docs(path, known_slugs, project_repos)
+                    proj, docs_list, omitted, tmsgs, parent, uncertain = _extract_ag_docs(
+                        path, known_slugs, project_repos, t3_session_projects
+                    )
                     upsert_source(skey, "antigravity_session", proj, "", st.st_mtime_ns, st.st_size, "", docs_list, omitted, tmsgs, parent=parent, uncertain=uncertain)
 
                 for skey, pname, repo_path, fingerprint in git_pending:
@@ -4645,6 +4750,24 @@ def _classify_sqlite_error(exc: Exception) -> tuple[str, str]:
     return "db_error", f"Episodic index error: {msg}"
 
 
+def _detect_active_session_ids() -> list[str]:
+    """Detect the currently running provider session UUID(s) from standard harness env vars."""
+    out: list[str] = []
+    for var in (
+        "AGENTVAULT_CURRENT_SESSION",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+        "CODEX_THREAD_ID",
+    ):
+        val = os.environ.get(var, "").strip()
+        if not val:
+            continue
+        base = val.split("#")[0].strip()
+        if base and base not in out:
+            out.append(base)
+    return out
+
+
 def _emit_recall_response(
     *,
     as_json: bool,
@@ -4659,6 +4782,8 @@ def _emit_recall_response(
     warning: str | None = None,
     error: str | None = None,
     exit_code: int = 0,
+    excluded_sessions: list[str] | None = None,
+    other_project_matches: int = 0,
 ) -> int:
     if as_json:
         payload: dict[str, Any] = {
@@ -4675,6 +4800,10 @@ def _emit_recall_response(
             "total": len(results),
             "results": results,
         }
+        if excluded_sessions:
+            payload["excluded_sessions"] = excluded_sessions
+        if other_project_matches > 0:
+            payload["other_project_matches"] = other_project_matches
         if warning:
             payload["warning"] = warning
         if error:
@@ -4693,14 +4822,20 @@ def _emit_recall_response(
     if warning:
         print(f"[WARNING: {warning}]")
     if not results:
-        print("(no episodic recall matches)")
+        if project and other_project_matches > 0:
+            print(
+                f"(no episodic recall matches in project '{project}'; "
+                f"{other_project_matches} match(es) exist in unassigned/other projects — retry without --project)"
+            )
+        else:
+            print("(no episodic recall matches)")
     else:
         for idx, item in enumerate(results, 1):
             date_short = item["ts"][:10] if item["ts"] else "n/a"
             scope_note = " [shared/global]" if project and item["project"] != project else ""
             print(
                 f"{idx}. [{item['source_type']}] [{item['project']}]{scope_note} ({date_short}) "
-                f"`{item['ref']}` — {truncate_text(item['title'], 90)}"
+                f"`{item['ref']}` — {truncate_text(item['title'], 86)}"
             )
             if item["status"] in ("archived", "superseded"):
                 print(f"   [{item['status'].upper()}]")
@@ -4716,6 +4851,9 @@ def cmd_recall(args: argparse.Namespace) -> int:
     source_filter = args.source
     limit = max(1, int(args.limit))
     as_json = bool(args.json)
+    extra_queries = [q for q in (getattr(args, "also", None) or []) if q and q.strip()]
+    all_queries = [args.query, *extra_queries]
+    display_query = " | ".join(all_queries) if len(all_queries) > 1 else args.query
 
     refresh_warning: str | None = None
     stale_index = False
@@ -4739,7 +4877,7 @@ def cmd_recall(args: argparse.Namespace) -> int:
                 else:
                     return _emit_recall_response(
                         as_json=as_json,
-                        query=args.query,
+                        query=display_query,
                         mode="AND",
                         project=project,
                         strict_project=strict_project,
@@ -4753,7 +4891,7 @@ def cmd_recall(args: argparse.Namespace) -> int:
     if not INDEX_DB.is_file():
         return _emit_recall_response(
             as_json=as_json,
-            query=args.query,
+            query=display_query,
             mode="AND",
             project=project,
             strict_project=strict_project,
@@ -4764,11 +4902,15 @@ def cmd_recall(args: argparse.Namespace) -> int:
             exit_code=1,
         )
 
-    tokens = _tokenize_fts5_query(args.query)
-    if not tokens:
+    tokenized_queries: list[tuple[str, list[str]]] = []
+    for raw_q in all_queries:
+        toks = _tokenize_fts5_query(raw_q)
+        if toks:
+            tokenized_queries.append((raw_q, toks))
+    if not tokenized_queries:
         return _emit_recall_response(
             as_json=as_json,
-            query=args.query,
+            query=display_query,
             mode="AND",
             project=project,
             strict_project=strict_project,
@@ -4785,7 +4927,7 @@ def cmd_recall(args: argparse.Namespace) -> int:
         err_code, err_msg = _classify_sqlite_error(exc)
         return _emit_recall_response(
             as_json=as_json,
-            query=args.query,
+            query=display_query,
             mode="AND",
             project=project,
             strict_project=strict_project,
@@ -4798,23 +4940,48 @@ def cmd_recall(args: argparse.Namespace) -> int:
 
     rows: list[tuple[Any, ...]] = []
     mode = "AND"
+    excluded_sessions: list[str] = []
+    other_project_matches = 0
     try:
         # Check whether DB has v2 shared_projects column (graceful compat for stale pre-v2 DB under --no-refresh)
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(docs)").fetchall()}
         has_shared_col = "shared_projects" in cols
 
-        where_extra: list[str] = []
-        extra_params: list[Any] = []
-        order_params: list[Any] = []
+        base_where: list[str] = []
+        base_params: list[Any] = []
         if not args.include_archived:
-            where_extra.append("d.status != 'archived'")
+            base_where.append("d.status != 'archived'")
+
+        # Combine explicit --exclude-session and automatic active-session exclusion (unless --include-current)
         if args.exclude_session:
             session = args.exclude_session.split("#")[0].strip()
             if session:
-                where_extra.append(
-                    "NOT (d.source_type IN ('codex_session','antigravity_session') AND substr(d.ref,1,instr(d.ref,'#')-1) IN (?,?,?))"
-                )
-                extra_params.extend([session, f"codex:{session}", f"antigravity:{session}"])
+                excluded_sessions.append(session)
+        if not getattr(args, "include_current", False):
+            for sid in _detect_active_session_ids():
+                if sid not in excluded_sessions:
+                    excluded_sessions.append(sid)
+
+        if excluded_sessions:
+            excl_vals: list[str] = []
+            for sid in excluded_sessions:
+                excl_vals.extend([sid, f"codex:{sid}", f"antigravity:{sid}"])
+            placeholders = ",".join("?" for _ in excl_vals)
+            base_where.append(
+                f"NOT (d.source_type IN ('codex_session','antigravity_session') "
+                f"AND substr(d.ref,1,instr(d.ref,'#')-1) IN ({placeholders}))"
+            )
+            base_params.extend(excl_vals)
+
+        if source_filter == "vault":
+            base_where.append("d.source_type = 'vault'")
+        elif source_filter == "sessions":
+            base_where.append("d.source_type IN ('codex_session', 'antigravity_session')")
+        elif source_filter == "git":
+            base_where.append("d.source_type = 'git_commit'")
+
+        where_extra = list(base_where)
+        extra_params = list(base_params)
         if project:
             if strict_project:
                 where_extra.append("d.project = ?")
@@ -4829,62 +4996,102 @@ def cmd_recall(args: argparse.Namespace) -> int:
                 where_extra.append("(d.project = ? OR (d.source_type = 'vault' AND d.project = 'global'))")
                 extra_params.append(project)
 
-        if source_filter == "vault":
-            where_extra.append("d.source_type = 'vault'")
-        elif source_filter == "sessions":
-            where_extra.append("d.source_type IN ('codex_session', 'antigravity_session')")
-        elif source_filter == "git":
-            where_extra.append("d.source_type = 'git_commit'")
-
         extra_sql = (" AND " + " AND ".join(where_extra)) if where_extra else ""
-        if project and not strict_project:
-            order_sql = "CASE WHEN d.project = ? THEN 0 ELSE 1 END ASC, rank ASC, d.ts DESC"
-            order_params.append(project)
-        else:
-            order_sql = "rank ASC, d.ts DESC"
+        base_extra_sql = (" AND " + " AND ".join(base_where)) if base_where else ""
 
-        # Exact lookups must survive ranking changes and historical supersession.
-        key = args.query.strip().lower()
-        match = re.fullmatch(r"(adr|exp)-\d+", key)
-        if match or re.fullmatch(r"[a-f0-9]{6,12}", key):
-            if key.startswith("adr-"):
-                pattern = "%/decisions/" + key + "-%"
-            elif key.startswith("exp-"):
-                pattern = "%/experiments.md#" + key
+        def _run_single_query(raw_q: str, tokens: list[str]) -> tuple[str, list[tuple[Any, ...]]]:
+            order_params: list[Any] = []
+            if project and not strict_project:
+                order_sql = "CASE WHEN d.project = ? THEN 0 ELSE 1 END ASC, rank ASC, d.ts DESC"
+                order_params.append(project)
             else:
-                pattern = "%-" + key + ".md" if len(key) == 6 else "%@" + key
-            order_sql = "CASE WHEN lower(d.ref) LIKE ? THEN 0 ELSE 1 END, " + order_sql
-            order_params.insert(0, pattern)
+                order_sql = "rank ASC, d.ts DESC"
+
+            # Exact lookups must survive ranking changes and historical supersession.
+            key = raw_q.strip().lower()
+            match = re.fullmatch(r"(adr|exp)-\d+", key)
+            if match or re.fullmatch(r"[a-f0-9]{6,12}", key):
+                if key.startswith("adr-"):
+                    pattern = "%/decisions/" + key + "-%"
+                elif key.startswith("exp-"):
+                    pattern = "%/experiments.md#" + key
+                else:
+                    pattern = "%-" + key + ".md" if len(key) == 6 else "%@" + key
+                order_sql = "CASE WHEN lower(d.ref) LIKE ? THEN 0 ELSE 1 END, " + order_sql
+                order_params.insert(0, pattern)
+            else:
+                order_sql = "CASE WHEN d.status IN ('archived','superseded') THEN 1 ELSE 0 END, " + order_sql
+
+            sql = f"""
+                SELECT
+                    d.source_type,
+                    d.project,
+                    d.ts,
+                    d.ref,
+                    d.title, d.status,
+                    bm25(docs_fts, 3.0, 1.0, 2.0, 0.5, 0.5) AS rank,
+                    snippet(docs_fts, 1, '>>', '<<', '...', 18) AS snip
+                FROM docs_fts
+                JOIN docs d ON d.id = docs_fts.rowid
+                WHERE docs_fts MATCH ?{extra_sql}
+                ORDER BY {order_sql}, d.ref
+                LIMIT ?
+            """
+            and_expr = " ".join(tokens)
+            q_rows = conn.execute(sql, [and_expr, *extra_params, *order_params, limit]).fetchall()
+            q_mode = "AND"
+            if not q_rows and len(tokens) > 1:
+                q_mode = "OR"
+                or_expr = " OR ".join(tokens)
+                q_rows = conn.execute(sql, [or_expr, *extra_params, *order_params, limit]).fetchall()
+            return q_mode, q_rows
+
+        if len(tokenized_queries) == 1:
+            mode, rows = _run_single_query(*tokenized_queries[0])
         else:
-            order_sql = "CASE WHEN d.status IN ('archived','superseded') THEN 1 ELSE 0 END, " + order_sql
+            merged_by_ref: dict[str, tuple[Any, ...]] = {}
+            used_or = False
+            for raw_q, toks in tokenized_queries:
+                q_mode, q_rows = _run_single_query(raw_q, toks)
+                if q_mode == "OR" and q_rows:
+                    used_or = True
+                for r in q_rows:
+                    ref_key = str(r[3])
+                    prev = merged_by_ref.get(ref_key)
+                    if prev is None or float(r[6]) < float(prev[6]):
+                        merged_by_ref[ref_key] = r
+            mode = "OR" if used_or else "AND"
+            rows = sorted(
+                merged_by_ref.values(),
+                key=lambda r: (
+                    1 if str(r[5]) in ("archived", "superseded") else 0,
+                    0 if (project and not strict_project and str(r[1]) == project) else (1 if project and not strict_project else 0),
+                    float(r[6]),
+                    str(r[3]),
+                ),
+            )[:limit]
 
-        sql = f"""
-            SELECT
-                d.source_type,
-                d.project,
-                d.ts,
-                d.ref,
-                d.title, d.status,
-                bm25(docs_fts, 3.0, 1.0, 2.0, 0.5, 0.5) AS rank,
-                snippet(docs_fts, 1, '>>', '<<', '...', 24) AS snip
-            FROM docs_fts
-            JOIN docs d ON d.id = docs_fts.rowid
-            WHERE docs_fts MATCH ?{extra_sql}
-            ORDER BY {order_sql}, d.ref
-            LIMIT ?
-        """
-
-        and_expr = " ".join(tokens)
-        rows = conn.execute(sql, [and_expr, *extra_params, *order_params, limit]).fetchall()
-        if not rows and len(tokens) > 1:
-            mode = "OR"
-            or_expr = " OR ".join(tokens)
-            rows = conn.execute(sql, [or_expr, *extra_params, *order_params, limit]).fetchall()
+        # Zero-leak out-of-scope count hint when --project yields 0 results (never leaks content)
+        if not rows and project and not strict_project:
+            count_sql = f"""
+                SELECT COUNT(DISTINCT d.id)
+                FROM docs_fts
+                JOIN docs d ON d.id = docs_fts.rowid
+                WHERE docs_fts MATCH ?{base_extra_sql}
+            """
+            seen_other = 0
+            for _raw_q, toks in tokenized_queries:
+                expr = " ".join(toks)
+                c_val = int(conn.execute(count_sql, [expr, *base_params]).fetchone()[0])
+                if c_val == 0 and len(toks) > 1:
+                    c_val = int(conn.execute(count_sql, [" OR ".join(toks), *base_params]).fetchone()[0])
+                seen_other = max(seen_other, c_val)
+            other_project_matches = seen_other
     except (sqlite3.Error, OSError) as exc:
         err_code, err_msg = _classify_sqlite_error(exc)
         return _emit_recall_response(
             as_json=as_json,
-            query=args.query,
+            query=display_query,
             mode=mode,
             project=project,
             strict_project=strict_project,
@@ -4914,7 +5121,7 @@ def cmd_recall(args: argparse.Namespace) -> int:
 
     return _emit_recall_response(
         as_json=as_json,
-        query=args.query,
+        query=display_query,
         mode=mode,
         project=project,
         strict_project=strict_project,
@@ -4924,6 +5131,8 @@ def cmd_recall(args: argparse.Namespace) -> int:
         stale_index=stale_index,
         warning=refresh_warning,
         exit_code=0,
+        excluded_sessions=excluded_sessions,
+        other_project_matches=other_project_matches,
     )
 
 
@@ -4947,15 +5156,46 @@ def cmd_status(_args: argparse.Namespace) -> int:
         print(f"Latest local archive age: {int(time.time() - archives[-1].stat().st_mtime)} s")
     if INDEX_DB.exists():
         print(f"Local index age: {int(time.time() - INDEX_DB.stat().st_mtime)} s")
+    ls_props: dict[str, str] = {}
     for unit in ("agentvault-livesync.service", "agentvault-backup.timer", "agentvault-backup.service"):
         try:
             res = subprocess.run(
                 ["systemctl", "--user", "show", unit, "-p", "ActiveState,ActiveEnterTimestamp,Result,NRestarts,ExecMainStatus"],
                 capture_output=True, text=True, timeout=3, check=False)
-            state = " ".join(res.stdout.splitlines()) if res.returncode == 0 else ""
+            lines = res.stdout.splitlines() if res.returncode == 0 else []
+            state = " ".join(lines)
+            if unit == "agentvault-livesync.service":
+                for ln in lines:
+                    k, _, v = ln.partition("=")
+                    if k:
+                        ls_props[k] = v
         except (OSError, subprocess.TimeoutExpired):
             state = ""
         print(f"systemd {unit}: {state or 'unknown'}")
+    ls_alerts: list[str] = []
+    if ls_props:
+        if ls_props.get("ActiveState") != "active":
+            ls_alerts.append(f"ActiveState={ls_props.get('ActiveState', 'unknown')}")
+        try:
+            n_restarts = int(ls_props.get("NRestarts", "0"))
+            if n_restarts > 0:
+                ls_alerts.append(f"NRestarts={n_restarts}")
+        except ValueError:
+            pass
+    try:
+        res_ls = subprocess.run(
+            ["journalctl", "--user", "-u", "agentvault-livesync.service", "--since", "24 hours ago",
+             "--grep", "Initial replication failed|Command 'daemon' failed", "--no-pager", "-o", "cat"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        if res_ls.returncode == 0 and res_ls.stdout.strip():
+            fail_cnt = sum(1 for ln in res_ls.stdout.splitlines() if "Initial replication failed" in ln)
+            if fail_cnt > 0:
+                ls_alerts.append(f"replication_failures_24h={fail_cnt}")
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if ls_alerts:
+        print(f"[WARNING] agentvault-livesync.service health alert: {', '.join(ls_alerts)}")
     try:
         # Match fixed messages only. Raw service logs can contain private material.
         res = subprocess.run(["journalctl", "--user", "-u", "agentvault-backup.service",
@@ -5052,6 +5292,8 @@ def cmd_handoff(args: argparse.Namespace) -> int:
 
     if args.file:
         body = Path(args.file).read_text(encoding="utf-8")
+    elif getattr(args, "body", None) is not None:
+        body = str(args.body)
     elif not sys.stdin.isatty():
         body = sys.stdin.read()
     else:
@@ -5332,9 +5574,9 @@ class VaultParser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     p = VaultParser(
         prog="agentvault",
-        description="AgentVault v2.6.1 — Provider-agnostic Materialized-View + Live-Git + FTS5 Episodic CLI",
+        description="AgentVault v2.6.2 — Provider-agnostic Materialized-View + Live-Git + FTS5 Episodic CLI",
     )
-    p.add_argument("--version", action="version", version="AgentVault v2.6.1")
+    p.add_argument("--version", action="version", version="AgentVault v2.6.2")
     sub = p.add_subparsers(dest="subcmd", required=True)
 
     sub.add_parser("status", help="Show vault, LiveSync, and backup health").set_defaults(func=cmd_status)
@@ -5381,6 +5623,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rec = sub.add_parser("recall", help="Hop 2: 0-token FTS5 recall across vault, Codex/AG sessions, and Git")
     p_rec.add_argument("query", help="Search query (FTS5 BM25 ranked)")
+    p_rec.add_argument(
+        "--also",
+        action="append",
+        default=[],
+        metavar="QUERY",
+        help="Additional query to merge & deduplicate in the same bounded recall call (repeatable)",
+    )
     p_rec.add_argument("--project", help="Filter to a specific project plus relevant global/shared vault knowledge")
     p_rec.add_argument(
         "--strict-project",
@@ -5388,12 +5637,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Restrict `--project` strictly to project-owned docs (exclude global and shared vault knowledge)",
     )
     p_rec.add_argument("--source", choices=["all", "vault", "sessions", "git"], default="all")
-    p_rec.add_argument("--limit", type=int, default=10)
+    p_rec.add_argument("--limit", type=int, default=6)
     p_rec.add_argument("--no-refresh", action="store_true", help="Do not auto-refresh stale index DB")
     p_rec.add_argument("--json", action="store_true", help="Emit structured JSON results")
     p_rec.add_argument("--include-archived", action="store_true")
     p_rec.add_argument("--exclude-session", help="Canonical provider session ID to omit")
-    _page_options(p_rec, 5000)
+    p_rec.add_argument(
+        "--include-current",
+        action="store_true",
+        help="Include the active provider session (auto-excluded by default via harness env vars)",
+    )
+    _page_options(p_rec, 3600)
     p_rec.set_defaults(func=cmd_recall)
 
     # Hop 3: show
@@ -5435,7 +5689,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_now_set.add_argument("--project", required=True, help="Project slug")
     p_now_set.add_argument("--agent", required=True, help="Agent/provider name")
     p_now_set.add_argument("--workspace", help="Optional workspace path (defaults to existing NOW.md workspace)")
-    p_now_set.add_argument("--file", help="Read body from file (otherwise stdin)")
+    p_now_set.add_argument("--file", help="Read body from file (otherwise --body/--text or stdin)")
+    p_now_set.add_argument("--body", "--text", dest="body", help="Inline NOW.md body text (alternative to stdin/--file)")
     p_now_set.add_argument("--force", action="store_true", help="Allow writing NOW.md > 1500 B")
     now_mode = p_now_set.add_mutually_exclusive_group()
     now_mode.add_argument("--dry-run", action="store_true", help="Validate and measure stdin or --file without writing")
@@ -5454,7 +5709,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ho.add_argument("--project", required=True)
     p_ho.add_argument("--agent", required=True)
     p_ho.add_argument("--title", required=True)
-    p_ho.add_argument("--file", help="Read handoff body from file (otherwise stdin)")
+    p_ho.add_argument("--file", help="Read handoff body from file (otherwise --body/--text or stdin)")
+    p_ho.add_argument("--body", "--text", dest="body", help="Inline handoff body text (alternative to stdin/--file)")
     p_ho.add_argument("--workspace", help="Workspace path metadata")
     p_ho.set_defaults(func=cmd_handoff)
 

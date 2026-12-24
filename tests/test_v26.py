@@ -455,3 +455,162 @@ class OperationalTests(AgentVaultBaseTest):
         # Check 8: --exclude-session "#foo" must not hide vault documents
         r_exc = json.loads(self.run_cli(["recall", "RESCOPE_OLD_BODY", "--exclude-session", "#foo", "--json", "--no-refresh"]).stdout)
         self.assertGreaterEqual(r_exc["total"], 1)
+
+    def test_v262_auto_exclude_active_session_also_and_hint(self):
+        # 1. Active session auto-excluded via CODEX_THREAD_ID / ANTIGRAVITY_CONVERSATION_ID unless --include-current
+        uid_cur = "abcdef01-0000-4000-8000-000000000021"
+        uid_old = "abcdef01-0000-4000-8000-000000000022"
+        (self.codex_dir / "sessions" / f"rollout-{uid_cur}.jsonl").write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": uid_cur, "cwd": str(self.repo_alpha)}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "SELF_ECHO_CURRENT_ONLY SHARED_MULTI_ALPHA"}})
+        )
+        (self.codex_dir / "sessions" / f"rollout-{uid_old}.jsonl").write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": uid_old, "cwd": str(self.repo_alpha)}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "PAST_SESSION_ONLY SHARED_MULTI_ALPHA"}})
+        )
+        (self.codex_dir / "sessions" / "rollout-abcdef01-0000-4000-8000-000000000023.jsonl").write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": "abcdef01-0000-4000-8000-000000000023", "cwd": str(self.repo_beta)}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "BETA_ONLY_OUTSIDE_HINT_TOKEN"}})
+        )
+        self.assertEqual(self.run_cli(["index", "--quiet"]).returncode, 0)
+
+        env_cur = {"CODEX_THREAD_ID": uid_cur}
+        r_auto = json.loads(self.run_cli(["recall", "SELF_ECHO_CURRENT_ONLY", "--json", "--no-refresh"], env_extra=env_cur).stdout)
+        self.assertEqual(r_auto["total"], 0)
+        self.assertIn(uid_cur, r_auto.get("excluded_sessions", []))
+
+        r_inc = json.loads(self.run_cli(["recall", "SELF_ECHO_CURRENT_ONLY", "--include-current", "--json", "--no-refresh"], env_extra=env_cur).stdout)
+        self.assertEqual(r_inc["total"], 1)
+        self.assertIn(uid_cur, r_inc["results"][0]["ref"])
+
+        # 2. Multi-query --also merges & deduplicates in one bounded call
+        r_also = json.loads(
+            self.run_cli(["recall", "PAST_SESSION_ONLY", "--also", "SHARED_MULTI_ALPHA", "--project", "alpha", "--json", "--no-refresh"], env_extra=env_cur).stdout
+        )
+        refs = [x["ref"] for x in r_also["results"]]
+        self.assertEqual(len(refs), len(set(refs)))
+        self.assertEqual(len(refs), 1)
+        self.assertIn(uid_old, refs[0])
+
+        # 3. Zero-leak out-of-scope count hint when --project yields 0 hits (never leaks content)
+        r_hint_json = json.loads(self.run_cli(["recall", "BETA_ONLY_OUTSIDE_HINT_TOKEN", "--project", "alpha", "--json", "--no-refresh"]).stdout)
+        self.assertEqual(r_hint_json["total"], 0)
+        self.assertEqual(r_hint_json["results"], [])
+        self.assertEqual(r_hint_json.get("other_project_matches"), 1)
+        r_hint_txt = self.run_cli(["recall", "BETA_ONLY_OUTSIDE_HINT_TOKEN", "--project", "alpha", "--no-refresh"]).stdout
+        self.assertIn("1 match(es) exist in unassigned/other projects", r_hint_txt)
+        self.assertNotIn("BETA_ONLY_OUTSIDE_HINT_TOKEN", r_hint_txt)
+        r_strict = json.loads(self.run_cli(["recall", "BETA_ONLY_OUTSIDE_HINT_TOKEN", "--project", "alpha", "--strict-project", "--json", "--no-refresh"]).stdout)
+        self.assertNotIn("other_project_matches", r_strict)
+
+    def test_v262_brief_stale_now_older_handoff_and_adr_cap(self):
+        from test_agentvault import git_run
+        # Set NOW.md updated_at to an old date before HEAD commit
+        now_path = self.vault / "projects/alpha/NOW.md"
+        now_path.write_text("---\ntype: now\nproject: alpha\nstatus: active\nupdated_at: 2020-01-01\n---\n# Current Focus\n- Old focus.\n")
+        git_run(self.repo_alpha, "commit", "--allow-empty", "-m", "newer commit after NOW")
+        # Create an even older handoff (2019-12-31) to verify older-than-NOW snippet suppression
+        (self.vault / "handoffs/2019-12-31-1000-alpha-codex-112233.md").write_text(
+            "---\ntype: handoff\nproject: alpha\nagent: codex\ncreated_at: 2019-12-31T10:00:00Z\n---\n# Old Handoff\nSTALE_HANDOFF_SNIPPET_CANARY\n"
+        )
+        # Create 12 active ADRs to verify default 10-ADR cap
+        dec_dir = self.vault / "projects/alpha/decisions"
+        dec_dir.mkdir(exist_ok=True)
+        for i in range(1, 13):
+            (dec_dir / f"ADR-{i:03d}-decision-{i}.md").write_text(
+                f"---\ntype: adr\nid: ADR-{i:03d}\nproject: alpha\nstatus: accepted\n---\n# ADR-{i:03d}: Decision Number {i}\n"
+            )
+        br = self.run_cli(["brief", "alpha"]).stdout
+        self.assertIn("[STALE:", br)
+        self.assertIn("older than NOW", br)
+        self.assertNotIn("STALE_HANDOFF_SNIPPET_CANARY", br)
+        self.assertIn("omitted 2 middle active ADRs", br)
+        self.assertIn("ADR-001", br)
+        self.assertIn("ADR-012", br)
+        # --all-decisions still shows all 12
+        br_all = self.run_cli(["brief", "alpha", "--all-decisions"]).stdout
+        self.assertIn("ADR-005", br_all)
+
+    def test_v262_root_session_excl_body_flag_same_day_stale_t3_fallback_and_hook_ignore(self):
+        import datetime as dt_mod
+        import os
+        import subprocess
+        from test_agentvault import git_run
+
+        # 1. ANTIGRAVITY_ROOT_CONVERSATION_ID auto-excluded when subagent runs recall
+        ag_file = next(self.ag_dir.rglob("logs")) / "transcript.jsonl"
+        ag_uid = ag_file.parents[2].name
+        ag_file.write_text(
+            json.dumps({"type": "SYSTEM_MESSAGE", "content": "[AgentVault] Project `alpha` active"}) + "\n"
+            + json.dumps({"type": "USER_INPUT", "content": "ROOT_PARENT_ONLY_CANARY"}) + "\n"
+        )
+        self.assertEqual(self.run_cli(["index", "--quiet"]).returncode, 0)
+        r_root_excl = json.loads(
+            self.run_cli(
+                ["recall", "ROOT_PARENT_ONLY_CANARY", "--json", "--no-refresh"],
+                env_extra={"ANTIGRAVITY_CONVERSATION_ID": "child-conv-0000-0000", "ANTIGRAVITY_ROOT_CONVERSATION_ID": ag_uid},
+            ).stdout
+        )
+        self.assertEqual(r_root_excl["total"], 0)
+        self.assertIn(ag_uid, r_root_excl.get("excluded_sessions", []))
+
+        # 2. --body / --text inline body support on now set & handoff (plus secret rejection)
+        r_now_body = self.run_cli(["now", "set", "--project", "alpha", "--agent", "test", "--body", "- Inline focus check."])
+        self.assertEqual(r_now_body.returncode, 0, r_now_body.stderr)
+        self.assertIn("Inline focus check.", (self.vault / "projects/alpha/NOW.md").read_text())
+        r_ho_text = self.run_cli(["handoff", "--project", "alpha", "--agent", "test", "--title", "Inline Handoff", "--text", "- Inline handoff body."])
+        self.assertEqual(r_ho_text.returncode, 0, r_ho_text.stderr)
+        self.assertIn("Inline handoff body.", (self.vault / "handoffs" / r_ho_text.stdout.strip().split("/")[-1]).read_text())
+        r_sec = self.run_cli(["now", "set", "--project", "alpha", "--agent", "test", "--body", "sk-FAKEINLINE1234567890abcdefghij"])
+        self.assertNotEqual(r_sec.returncode, 0)
+
+        # 3. Same-day [STALE] detection when a git commit occurs after NOW.md's mtime on the same day
+        now_path = self.vault / "projects/alpha/NOW.md"
+        today_utc = dt_mod.datetime.now(dt_mod.timezone.utc)
+        now_path.write_text(f"---\ntype: now\nproject: alpha\nstatus: active\nupdated_at: {today_utc.strftime('%Y-%m-%d')}\n---\n# Current Focus\n- Morning focus.\n")
+        earlier = today_utc.timestamp() - 120
+        os.utime(now_path, (earlier, earlier))
+        git_run(self.repo_alpha, "commit", "--allow-empty", "-m", "same day commit after NOW")
+        br_same = self.run_cli(["brief", "alpha"]).stdout
+        self.assertIn("[STALE:", br_same)
+        self.assertIn("newer commit(s) on HEAD", br_same)
+        # Updating NOW.md after the commit clears [STALE] on the same day
+        future = today_utc.timestamp() + 5
+        os.utime(now_path, (future, future))
+        self.assertNotIn("[STALE:", self.run_cli(["brief", "alpha"]).stdout)
+
+        # 4. Read-only AGENTVAULT_T3_STATE_DB fallback rescues unassigned session into its project
+        unassigned_uid = "deadbeef-1111-4000-8000-000000000099"
+        (self.codex_dir / "sessions" / f"rollout-{unassigned_uid}.jsonl").write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": unassigned_uid}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "T3_RESCUED_SESSION_MARKER"}})
+        )
+        t3_db = self.root / "t3_state.sqlite"
+        with sqlite3.connect(t3_db) as c:
+            c.execute("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT)")
+            c.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT)")
+            c.execute("CREATE TABLE orchestration_v2_projection_provider_threads (provider_session_id TEXT, thread_id TEXT, payload_json TEXT)")
+            c.execute("INSERT INTO projection_projects VALUES ('p1', ?)", (str(self.repo_beta),))
+            c.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('t1', 'p1')")
+            c.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, 't1', '{}')", (unassigned_uid,))
+        self.assertEqual(self.run_cli(["index", "--quiet"], env_extra={"AGENTVAULT_T3_STATE_DB": str(t3_db)}).returncode, 0)
+        res_t3 = json.loads(
+            self.run_cli(["recall", "T3_RESCUED_SESSION_MARKER", "--project", "beta", "--strict-project", "--json", "--no-refresh"]).stdout
+        )["results"]
+        self.assertEqual(len(res_t3), 1)
+        self.assertEqual(res_t3[0]["project"], "beta")
+
+        # 5. session-start-hook.py respects {"ignore": true} in .agents/memory.json
+        from test_agentvault import HOOK_SCRIPT
+        ignored_ws = self.root / "ignored-mirror"
+        (ignored_ws / ".agents").mkdir(parents=True)
+        (ignored_ws / ".agents/memory.json").write_text('{"ignore": true}\n')
+        h_out = subprocess.run(
+            ["python3", HOOK_SCRIPT],
+            input=json.dumps({"cwd": str(ignored_ws)}),
+            text=True,
+            capture_output=True,
+            env=self.env,
+            check=True,
+        ).stdout.strip()
+        self.assertEqual(h_out, "{}")

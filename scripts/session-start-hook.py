@@ -71,6 +71,8 @@ def inspect_workspace(cwd_str: str) -> tuple[str | None, Path | None, bool]:
         if cfg.is_file():
             try:
                 data = json.loads(cfg.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("ignore") is True:
+                    return None, None, False
                 if isinstance(data, dict) and data.get("project"):
                     slug = slugify(str(data["project"]))
                     return slug, parent, project_exists_in_vault(slug)
