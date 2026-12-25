@@ -614,3 +614,31 @@ class OperationalTests(AgentVaultBaseTest):
             check=True,
         ).stdout.strip()
         self.assertEqual(h_out, "{}")
+
+        # 6. session-start-hook.py warns when a Git repo lacks a remote and clears once configured
+        local_only = self.root / "local-only-proj"
+        local_only.mkdir()
+        subprocess.run(["git", "-C", str(local_only), "init", "-b", "main"], check=True, capture_output=True)
+        h_no_rem = subprocess.run(
+            ["python3", HOOK_SCRIPT],
+            input=json.dumps({"cwd": str(local_only)}),
+            text=True,
+            capture_output=True,
+            env=self.env,
+            check=True,
+        ).stdout
+        self.assertIn("[Git] No remote configured for `local-only-proj`", h_no_rem)
+        subprocess.run(
+            ["git", "-C", str(local_only), "remote", "add", "origin", "https://github.com/example/local-only-proj.git"],
+            check=True,
+            capture_output=True,
+        )
+        h_with_rem = subprocess.run(
+            ["python3", HOOK_SCRIPT],
+            input=json.dumps({"cwd": str(local_only)}),
+            text=True,
+            capture_output=True,
+            env=self.env,
+            check=True,
+        ).stdout
+        self.assertNotIn("[Git] No remote configured", h_with_rem)

@@ -110,6 +110,19 @@ def inspect_workspace(cwd_str: str) -> tuple[str | None, Path | None, bool]:
     return None, None, False
 
 
+def _has_git_remote(project_root: Path) -> bool:
+    """Return True if project_root (or its primary linked worktree) has any Git remote configured."""
+    primary = _git_primary_root_fast(project_root) or project_root
+    cfg = primary / ".git" / "config"
+    if not cfg.is_file():
+        return False
+    try:
+        text = cfg.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return bool(re.search(r'(?m)^\[remote\s+"[^"]+"\]', text))
+
+
 def main() -> int:
     try:
         payload = json.loads(sys.stdin.read() or "{}")
@@ -129,6 +142,11 @@ def main() -> int:
             msg = (
                 f"[AgentVault] Workspace `{slug}` (`{project_root}`) is not yet tracked in `{VAULT_DIR}`. "
                 f"For non-trivial multi-turn work, run `agentvault init-project {slug} --workspace \"{project_root}\" --goal \"<goal>\"`."
+            )
+        if not _has_git_remote(project_root):
+            msg += (
+                f" [Git] No remote configured for `{slug}` — run `ensure-remote --attach` once "
+                f"`Rubense110/{slug}` exists (or ask the user to create it + add `rcmdr-crew`)."
             )
         print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}))
     except Exception:
