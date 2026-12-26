@@ -43,7 +43,7 @@ elif ! grep -Eq 'AgentVault v2\.6(\.[0-9]+)?\b' "$CANONICAL_AGENTS"; then
 fi
 
 # 1. CLI wrappers in ~/.local/bin
-chmod +x "$REPO_DIR/bin/agentvault" "$REPO_DIR/scripts/"*.sh "$REPO_DIR/scripts/session-start-hook.py" 2>/dev/null || true
+chmod +x "$REPO_DIR/bin/agentvault" "$REPO_DIR/scripts/"*.sh "$REPO_DIR/scripts/session-start-hook.py" "$REPO_DIR/scripts/quota_guard.py" 2>/dev/null || true
 link_safe "$REPO_DIR/bin/agentvault" "$HOME/.local/bin/agentvault"
 
 # 2. Codex CLI

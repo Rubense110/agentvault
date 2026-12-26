@@ -123,13 +123,31 @@ def _has_git_remote(project_root: Path) -> bool:
     return bool(re.search(r'(?m)^\[remote\s+"[^"]+"\]', text))
 
 
+def _quota_warning_fast() -> str | None:
+    if os.environ.get("AGENTVAULT_DISABLE_QUOTA_GUARD") == "1":
+        return None
+    try:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import quota_guard  # type: ignore
+
+        return quota_guard.build_session_start_warning()
+    except Exception:
+        return None
+
+
 def main() -> int:
     try:
         payload = json.loads(sys.stdin.read() or "{}")
         cwd = payload.get("cwd") or (payload.get("workspacePaths") or [""])[0]
         slug, project_root, exists = inspect_workspace(str(cwd))
+        quota_warn = _quota_warning_fast()
         if not slug or not project_root:
-            print("{}")
+            if quota_warn:
+                print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": quota_warn}}]}))
+            else:
+                print("{}")
             return 0
 
         if exists:
@@ -148,6 +166,8 @@ def main() -> int:
                 f" [Git] No remote configured for `{slug}` — run `ensure-remote --attach` once "
                 f"`Rubense110/{slug}` exists (or ask the user to create it + add `rcmdr-crew`)."
             )
+        if quota_warn:
+            msg += f" {quota_warn}"
         print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}))
     except Exception:
         print("{}")

@@ -8,5 +8,20 @@
         "timeout": 5
       }
     ]
+  },
+  "quota-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "mcp_t3-code_delegate_task|mcp_t3-code_tool_call|delegate_task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/agentvault/scripts/quota_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
   }
 }
